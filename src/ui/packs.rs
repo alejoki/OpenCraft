@@ -13,14 +13,19 @@
 //! pixel grid).
 
 use super::menu::{hit_test, Rect, MENU_PAD, MENU_TOP};
-use super::screens::SCREEN_WIDTH;
-use super::LINE_HEIGHT;
 
 /// Width in px of each per-row reorder action target (Up/Down).
-pub const PACK_ACTION_WIDTH: f32 = 44.0;
-/// Panel width in px for the Packs screen, matching the other simple
-/// screens so they share one visual width.
-pub const PACK_SCREEN_WIDTH: f32 = SCREEN_WIDTH;
+pub const PACK_ACTION_WIDTH: f32 = 42.0;
+/// Horizontal gap between Up and Down action buttons in px.
+pub const PACK_ACTION_GAP: f32 = 4.0;
+/// Panel width in px for the Packs screen.
+pub const PACK_SCREEN_WIDTH: f32 = 520.0;
+/// Height of one pack row card in px.
+pub const PACK_ROW_HEIGHT: f32 = 36.0;
+/// Vertical gap between pack row cards in px.
+pub const PACK_ROW_GAP: f32 = 6.0;
+/// Header bar height for the Packs panel in px.
+pub const PACK_HEADER_HEIGHT: f32 = 42.0;
 
 /// One row of the Packs screen, in display order.
 ///
@@ -148,10 +153,9 @@ fn centered_x(surface_w: u32, width: f32) -> f32 {
     ((surface_w as f32 - width) / 2.0).max(0.0)
 }
 
-/// Top edge of row `index`: top-anchored under the stats overlay, same as
-/// `screens::row_y`.
+/// Top edge of row `index` under the Packs panel header.
 fn row_y(index: usize) -> f32 {
-    MENU_TOP + MENU_PAD + index as f32 * LINE_HEIGHT
+    MENU_TOP + PACK_HEADER_HEIGHT + MENU_PAD + index as f32 * (PACK_ROW_HEIGHT + PACK_ROW_GAP)
 }
 
 /// Rect of row `index` at the full panel width.
@@ -160,17 +164,20 @@ fn row_rect(surface_w: u32, index: usize) -> Rect {
         centered_x(surface_w, PACK_SCREEN_WIDTH),
         row_y(index),
         PACK_SCREEN_WIDTH,
-        LINE_HEIGHT,
+        PACK_ROW_HEIGHT,
     )
 }
 
-/// The dark panel rect behind `row_count` pack rows plus the Back row.
+/// The dark panel rect behind `row_count` pack rows (at least 1 slot for
+/// empty state) plus the Back row.
 pub fn pack_panel_rect(surface_w: u32, row_count: usize) -> Rect {
+    let slots = row_count.max(1) + 1;
+    let body_h = slots as f32 * PACK_ROW_HEIGHT + slots.saturating_sub(1) as f32 * PACK_ROW_GAP;
     (
         centered_x(surface_w, PACK_SCREEN_WIDTH) - MENU_PAD,
         MENU_TOP,
         PACK_SCREEN_WIDTH + 2.0 * MENU_PAD,
-        2.0 * MENU_PAD + (row_count + 1) as f32 * LINE_HEIGHT,
+        PACK_HEADER_HEIGHT + 2.0 * MENU_PAD + body_h,
     )
 }
 
@@ -182,18 +189,29 @@ pub fn pack_row_rect(surface_w: u32, index: usize, row_count: usize) -> Option<R
 /// Rect of the second-from-right action slice ("up") of row `index`.
 pub fn pack_up_rect(surface_w: u32, index: usize) -> Rect {
     let (x, y, w, h) = row_rect(surface_w, index);
-    (x + w - 2.0 * PACK_ACTION_WIDTH, y, PACK_ACTION_WIDTH, h)
+    (
+        x + w - 8.0 - 2.0 * PACK_ACTION_WIDTH - PACK_ACTION_GAP,
+        y + 4.0,
+        PACK_ACTION_WIDTH,
+        h - 8.0,
+    )
 }
 
 /// Rect of the rightmost action slice ("down") of row `index`.
 pub fn pack_down_rect(surface_w: u32, index: usize) -> Rect {
     let (x, y, w, h) = row_rect(surface_w, index);
-    (x + w - PACK_ACTION_WIDTH, y, PACK_ACTION_WIDTH, h)
+    (
+        x + w - 8.0 - PACK_ACTION_WIDTH,
+        y + 4.0,
+        PACK_ACTION_WIDTH,
+        h - 8.0,
+    )
 }
 
-/// Geometry of the Back row, which sits directly after the last pack row.
+/// Geometry of the Back row, which sits directly after the pack rows (or the
+/// empty-state slot when `row_count == 0`).
 pub fn pack_back_rect(surface_w: u32, row_count: usize) -> Rect {
-    row_rect(surface_w, row_count)
+    row_rect(surface_w, row_count.max(1))
 }
 
 /// What the cursor is over on the Packs screen.
@@ -442,25 +460,25 @@ mod tests {
     // -- geometry and hit-testing --------------------------------------
 
     #[test]
-    fn row_rects_are_contiguous_and_line_height_tall() {
+    fn row_rects_are_spaced_and_row_height_tall() {
         let first = pack_row_rect(800, 0, 3).unwrap();
         let second = pack_row_rect(800, 1, 3).unwrap();
         let third = pack_row_rect(800, 2, 3).unwrap();
-        assert_eq!(first.3, LINE_HEIGHT);
-        assert_eq!(first.1 + first.3, second.1);
-        assert_eq!(second.1 + second.3, third.1);
+        assert_eq!(first.3, PACK_ROW_HEIGHT);
+        assert_eq!(first.1 + first.3 + PACK_ROW_GAP, second.1);
+        assert_eq!(second.1 + second.3 + PACK_ROW_GAP, third.1);
         assert_eq!(first.0, second.0);
         assert_eq!(pack_row_rect(800, 3, 3), None);
     }
 
     #[test]
-    fn panel_height_wraps_rows_back_and_padding() {
+    fn panel_height_wraps_header_rows_back_and_padding() {
         let panel = pack_panel_rect(800, 2);
         assert_eq!(panel.1, MENU_TOP);
         assert_eq!(
             panel.3,
-            2.0 * MENU_PAD + 3.0 * LINE_HEIGHT,
-            "rows + Back line + padding"
+            PACK_HEADER_HEIGHT + 2.0 * MENU_PAD + 3.0 * PACK_ROW_HEIGHT + 2.0 * PACK_ROW_GAP,
+            "header + rows + Back + gaps + padding"
         );
         assert_eq!(panel.0, pack_row_rect(800, 0, 2).unwrap().0 - MENU_PAD);
     }
@@ -469,21 +487,21 @@ mod tests {
     fn back_rect_is_the_row_after_the_last_pack_row() {
         let back = pack_back_rect(800, 2);
         let last = pack_row_rect(800, 1, 2).unwrap();
-        assert_eq!(back.1, last.1 + last.3);
+        assert_eq!(back.1, last.1 + last.3 + PACK_ROW_GAP);
         assert_eq!(back.0, last.0);
-        assert_eq!(back.3, LINE_HEIGHT);
+        assert_eq!(back.3, PACK_ROW_HEIGHT);
     }
 
     #[test]
-    fn up_and_down_actions_are_right_edge_slices() {
+    fn up_and_down_actions_are_right_edge_mini_buttons() {
         let row = pack_row_rect(800, 1, 3).unwrap();
         let up = pack_up_rect(800, 1);
         let down = pack_down_rect(800, 1);
         assert_eq!(up.2, PACK_ACTION_WIDTH);
         assert_eq!(down.2, PACK_ACTION_WIDTH);
-        assert_eq!(up.0 + up.2, down.0);
-        assert_eq!(down.0 + down.2, row.0 + row.2);
-        assert_eq!((up.1, down.1), (row.1, row.1));
+        assert_eq!(up.0 + up.2 + PACK_ACTION_GAP, down.0);
+        assert_eq!(down.0 + down.2, row.0 + row.2 - 8.0);
+        assert_eq!((up.1, down.1), (row.1 + 4.0, row.1 + 4.0));
     }
 
     #[test]

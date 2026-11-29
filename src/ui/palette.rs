@@ -66,11 +66,11 @@ const GRID_TOP: f32 = SEARCH_TOP + SEARCH_HEIGHT + SEARCH_GAP;
 const FOOTER_TOP: f32 = GRID_TOP + GRID_H + SEARCH_GAP;
 const PANEL_H: f32 = FOOTER_TOP + FOOTER_HEIGHT + PANEL_PAD;
 
-const PANEL_COLOR: [f32; 4] = [0.07, 0.07, 0.09, 0.94];
-const SEARCH_COLOR: [f32; 4] = [0.13, 0.13, 0.17, 1.0];
-const SLOT_COLOR: [f32; 4] = [0.20, 0.20, 0.24, 1.0];
-const SELECTION_COLOR: [f32; 4] = [0.38, 0.34, 0.16, 1.0];
-const HOVER_COLOR: [f32; 4] = [0.28, 0.30, 0.36, 1.0];
+const PANEL_COLOR: [f32; 4] = super::theme::PANEL_BG;
+const SEARCH_COLOR: [f32; 4] = super::theme::INPUT_BG;
+const SLOT_COLOR: [f32; 4] = super::theme::SLOT_BG;
+const SELECTION_COLOR: [f32; 4] = super::theme::SLOT_SELECTED;
+const HOVER_COLOR: [f32; 4] = super::theme::SLOT_HOVER;
 
 // ---------------------------------------------------------------------------
 // Entry stock

@@ -12,8 +12,8 @@ use super::quad::Quad;
 use crate::pack::PackLogo;
 use opencraft_gfx::context::RenderContext;
 
-/// Engine-styled title text. "Engine-styled" is the same monospace family
-/// every other UI string uses (see `ui::text`).
+/// Engine-styled title text, using the bundled voxel default font
+/// (`ui::text::DEFAULT_FONT_FAMILY`) shared across all UI strings.
 pub const TITLE_TEXT: &str = "OpenCraft";
 
 /// Large title font size: 44 px versus the 18 px UI font (>2x).
@@ -23,12 +23,10 @@ pub const TITLE_FONT_SIZE: f32 = 44.0;
 pub const TITLE_LINE_HEIGHT: f32 = 56.0;
 
 /// Top edge of the title strip, in physical pixels (y down).
-pub const TITLE_STRIP_TOP: f32 = 4.0;
+pub const TITLE_STRIP_TOP: f32 = 16.0;
 
-/// Height of the title strip. The no-churn decision: the strip ends where
-/// every fixed panel begins (`menu::MENU_TOP == 60.0`), so no screen
-/// geometry or hit test moves.
-pub const TITLE_STRIP_HEIGHT: f32 = super::menu::MENU_TOP - 8.0;
+/// Height of the title strip above [`super::menu::MENU_TOP`].
+pub const TITLE_STRIP_HEIGHT: f32 = 60.0;
 
 /// A full-surface tint quad from straight RGBA bytes (`u8 / 255 -> f32`,
 /// the same convention the pack manifest documents for `overlay_tint`).
@@ -440,13 +438,13 @@ mod tests {
 
     #[test]
     fn logo_rect_preserves_aspect_and_fills_strip_height() {
-        // 64x32 logo: 2:1 aspect, fitted to a 52 px strip.
+        // 64x32 logo: 2:1 aspect, fitted to TITLE_STRIP_HEIGHT.
         let (x, y, w, h) = logo_rect(800, 64, 32, TITLE_STRIP_HEIGHT);
-        assert_close(h, 52.0, "height");
-        assert_close(w, 104.0, "width keeps 2:1 aspect");
+        assert_close(h, TITLE_STRIP_HEIGHT, "height");
+        assert_close(w, TITLE_STRIP_HEIGHT * 2.0, "width keeps 2:1 aspect");
         assert_close(w / h, 2.0, "aspect");
         assert_close(y, TITLE_STRIP_TOP, "top anchored");
-        assert_close(x, (800.0 - 104.0) / 2.0, "centered horizontally");
+        assert_close(x, (800.0 - w) / 2.0, "centered horizontally");
     }
 
     #[test]

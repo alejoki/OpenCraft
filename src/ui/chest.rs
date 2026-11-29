@@ -55,8 +55,8 @@ const HOTBAR_SEPARATOR_TOP: f32 =
 const PANEL_W: f32 = 2.0 * PANEL_PAD + GRID_W;
 const PANEL_H: f32 = HOTBAR_TOP + SLOT_SIZE + FOOTER_HEIGHT + PANEL_PAD;
 
-const PANEL_COLOR: [f32; 4] = [0.07, 0.07, 0.09, 0.94];
-const SLOT_COLOR: [f32; 4] = [0.20, 0.20, 0.24, 1.0];
+const PANEL_COLOR: [f32; 4] = super::theme::PANEL_BG;
+const SLOT_COLOR: [f32; 4] = super::theme::SLOT_BG;
 
 // ---------------------------------------------------------------------------
 // Screen state

@@ -1,5 +1,24 @@
 use glyphon::{Attrs, Buffer, Color, Family, Metrics, Shaping, TextArea};
 
+/// Bundled default UI font: Monocraft (SIL Open Font License 1.1).
+pub const DEFAULT_FONT_BYTES: &[u8] = include_bytes!("../../assets/fonts/Monocraft.otf");
+
+/// Family name of the bundled voxel default font.
+pub const DEFAULT_FONT_FAMILY: &str = "Monocraft";
+
+/// Build a [`glyphon::FontSystem`] preloaded with the bundled voxel default
+/// font while keeping system fallback fonts for rare Unicode glyphs.
+pub fn default_font_system() -> glyphon::FontSystem {
+    let mut font_system = glyphon::FontSystem::new();
+    font_system
+        .db_mut()
+        .load_font_data(DEFAULT_FONT_BYTES.to_vec());
+    font_system
+        .db_mut()
+        .set_monospace_family(DEFAULT_FONT_FAMILY);
+    font_system
+}
+
 /// Reusable text buffer for the live stats overlay.
 ///
 /// `update` is driven at the stats cadence (0.25 s), not per frame:
@@ -58,7 +77,7 @@ impl StatsOverlay {
             self.buffer.set_text(
                 font_system,
                 text,
-                Attrs::new().family(Family::Monospace),
+                Attrs::new().family(Family::Name(DEFAULT_FONT_FAMILY)),
                 Shaping::Advanced,
             );
             self.last_text = text.to_string();
@@ -129,5 +148,34 @@ mod tests {
         assert_eq!(tinted.default_color.as_rgba(), [200, 100, 50, 128]);
         assert_eq!((tinted.left, tinted.top), (10.0, 12.0));
         assert_eq!(tinted.bounds, glyphon::TextBounds::default());
+    }
+
+    #[test]
+    fn default_font_system_registers_monocraft_and_shapes_ui_strings() {
+        let mut font_system = default_font_system();
+        let has_monocraft = font_system.db().faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(name, _)| name == DEFAULT_FONT_FAMILY)
+        });
+        assert!(
+            has_monocraft,
+            "bundled {DEFAULT_FONT_FAMILY} font must be registered in fontdb"
+        );
+
+        let mut overlay = StatsOverlay::new(&mut font_system);
+        for sample in [
+            "OpenCraft",
+            "FPS: 120 | Pos: (12, 64, -8)",
+            "Field of View: 75 deg",
+            "alpha — 2026-11-29",
+        ] {
+            overlay.update(&mut font_system, 1280.0, 720.0, sample);
+            let width = overlay.measured_width();
+            assert!(
+                width.is_finite() && width > 0.0,
+                "sample {sample:?} produced invalid width {width}"
+            );
+        }
     }
 }

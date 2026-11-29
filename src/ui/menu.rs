@@ -16,17 +16,34 @@ use winit::keyboard::KeyCode;
 use super::LINE_HEIGHT;
 use crate::settings::keybind::key_to_string;
 use crate::settings::{
-    Keybinds, SettingsWarning, FOV_MAX, FOV_MIN, RENDER_DISTANCE_MAX, RENDER_DISTANCE_MIN,
-    SENSITIVITY_MAX, SENSITIVITY_MIN, VOLUME_MAX, VOLUME_MIN, VOLUME_STEP,
+    Keybinds, Settings, SettingsWarning, FOV_MAX, FOV_MIN, RENDER_DISTANCE_MAX,
+    RENDER_DISTANCE_MIN, SENSITIVITY_MAX, SENSITIVITY_MIN, VOLUME_MAX, VOLUME_MIN, VOLUME_STEP,
 };
 
-/// Fixed panel width in px. Wide enough for "Mouse Sensitivity: 0.0022"
-/// style lines at `FONT_SIZE` 18.
-pub const MENU_WIDTH: f32 = 360.0;
-/// Panel top edge in px. Leaves room for the stats overlay's top lines.
-pub const MENU_TOP: f32 = 60.0;
-/// Inner padding between the panel edge and the first/last row, in px.
-pub const MENU_PAD: f32 = 8.0;
+/// Panel width in px for the categorized settings menu.
+pub const MENU_WIDTH: f32 = 540.0;
+/// Panel top edge in px. Leaves room for the title strip and stats pill.
+pub const MENU_TOP: f32 = 92.0;
+/// Inner padding between the panel edge and content, in px.
+pub const MENU_PAD: f32 = 18.0;
+/// Header bar height on modal panels in px.
+pub const SETTINGS_HEADER_HEIGHT: f32 = 40.0;
+/// Category tab bar height in px.
+pub const TAB_BAR_HEIGHT: f32 = 32.0;
+/// Horizontal gap between category tabs in px.
+pub const TAB_GAP: f32 = 6.0;
+/// Height of one settings row card in px.
+pub const SETTINGS_ROW_HEIGHT: f32 = 34.0;
+/// Vertical gap between settings row cards in px.
+pub const SETTINGS_ROW_GAP: f32 = 6.0;
+/// Height of the transient hint/warning callout strip in px.
+pub const SETTINGS_NOTICE_HEIGHT: f32 = 26.0;
+/// Height of the Close footer button in px.
+pub const SETTINGS_CLOSE_HEIGHT: f32 = 36.0;
+/// Width of the `[-]` and `[+]` stepper buttons on stepped rows.
+pub const STEP_BTN_WIDTH: f32 = 28.0;
+/// Minimum body height (in rows) so sparse tabs stay visually balanced.
+const SETTINGS_MIN_BODY_ROWS: usize = 4;
 /// One step of the sensitivity adjustment, within
 /// [`SENSITIVITY_MIN`, `SENSITIVITY_MAX`].
 pub const SENSITIVITY_STEP: f32 = 0.0005;
@@ -179,6 +196,147 @@ pub fn row(index: usize) -> Option<MenuRow> {
     ROWS.get(index).copied()
 }
 
+/// Top-level categories in the reworked Settings menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsCategory {
+    Graphics,
+    Controls,
+    Audio,
+    Packs,
+}
+
+const GRAPHICS_ROWS: [MenuRow; 4] = [
+    MenuRow::Fov,
+    MenuRow::RenderDistance,
+    MenuRow::Fullscreen,
+    MenuRow::Vsync,
+];
+
+const CONTROLS_ROWS: [MenuRow; 8] = [
+    MenuRow::MouseSensitivity,
+    MenuRow::Bind(BindAction::Forward),
+    MenuRow::Bind(BindAction::Backward),
+    MenuRow::Bind(BindAction::Left),
+    MenuRow::Bind(BindAction::Right),
+    MenuRow::Bind(BindAction::JumpOrUp),
+    MenuRow::Bind(BindAction::CrouchOrDown),
+    MenuRow::Bind(BindAction::Sprint),
+];
+
+const AUDIO_ROWS: [MenuRow; 1] = [MenuRow::Volume];
+const PACKS_ROWS: [MenuRow; 1] = [MenuRow::Packs];
+
+impl SettingsCategory {
+    /// All categories in tab bar order (left-to-right).
+    pub const ALL: [SettingsCategory; 4] = [
+        SettingsCategory::Graphics,
+        SettingsCategory::Controls,
+        SettingsCategory::Audio,
+        SettingsCategory::Packs,
+    ];
+
+    /// Short display title for the category tab.
+    pub const fn label(self) -> &'static str {
+        match self {
+            SettingsCategory::Graphics => "Graphics",
+            SettingsCategory::Controls => "Controls",
+            SettingsCategory::Audio => "Audio",
+            SettingsCategory::Packs => "Packs",
+        }
+    }
+
+    /// The settings rows belonging to this category.
+    pub const fn rows(self) -> &'static [MenuRow] {
+        match self {
+            SettingsCategory::Graphics => &GRAPHICS_ROWS,
+            SettingsCategory::Controls => &CONTROLS_ROWS,
+            SettingsCategory::Audio => &AUDIO_ROWS,
+            SettingsCategory::Packs => &PACKS_ROWS,
+        }
+    }
+
+    /// Advance to the next category tab (wrapping around).
+    pub const fn next(self) -> Self {
+        match self {
+            SettingsCategory::Graphics => SettingsCategory::Controls,
+            SettingsCategory::Controls => SettingsCategory::Audio,
+            SettingsCategory::Audio => SettingsCategory::Packs,
+            SettingsCategory::Packs => SettingsCategory::Graphics,
+        }
+    }
+
+    /// Move to the previous category tab (wrapping around).
+    pub const fn prev(self) -> Self {
+        match self {
+            SettingsCategory::Graphics => SettingsCategory::Packs,
+            SettingsCategory::Controls => SettingsCategory::Graphics,
+            SettingsCategory::Audio => SettingsCategory::Controls,
+            SettingsCategory::Packs => SettingsCategory::Audio,
+        }
+    }
+
+    /// Contextual hint shown in the callout banner when no capture or warning
+    /// is active.
+    pub const fn hint(self) -> &'static str {
+        match self {
+            SettingsCategory::Graphics => {
+                "Click [-]/[+] or Left/Right click sliders; click switches to toggle"
+            }
+            SettingsCategory::Controls => {
+                "Click any keybind to rebind; use [-]/[+] to tune sensitivity"
+            }
+            SettingsCategory::Audio => "Click [-]/[+] or Left/Right click to adjust master volume",
+            SettingsCategory::Packs => "Open Resource Packs manager to toggle or reorder packs",
+        }
+    }
+}
+
+/// Interactive hit-test targets inside the categorized Settings menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTarget {
+    /// Switch to a settings category tab.
+    Tab(SettingsCategory),
+    /// Decrement a stepped value row (`[-]`).
+    StepDown(MenuRow),
+    /// Increment a stepped value row (`[+]`).
+    StepUp(MenuRow),
+    /// Click a row body (or Close button).
+    Row(MenuRow),
+}
+
+/// Whether `row` is a stepped numeric setting rendered with a slider and
+/// `[-]` / `[+]` stepper buttons.
+pub const fn is_stepped_row(row: MenuRow) -> bool {
+    matches!(
+        row,
+        MenuRow::MouseSensitivity | MenuRow::Fov | MenuRow::RenderDistance | MenuRow::Volume
+    )
+}
+
+/// Normalized `0.0..=1.0` fill fraction for a stepped row's slider bar.
+pub fn stepped_fraction(row: MenuRow, settings: &Settings) -> f32 {
+    let frac = match row {
+        MenuRow::Fov => (f64::from(settings.fov_degrees) - FOV_MIN) / (FOV_MAX - FOV_MIN),
+        MenuRow::RenderDistance => {
+            f64::from(settings.render_distance - RENDER_DISTANCE_MIN)
+                / f64::from(RENDER_DISTANCE_MAX - RENDER_DISTANCE_MIN)
+        }
+        MenuRow::MouseSensitivity => {
+            (f64::from(settings.mouse_sensitivity) - SENSITIVITY_MIN)
+                / (SENSITIVITY_MAX - SENSITIVITY_MIN)
+        }
+        MenuRow::Volume => {
+            f64::from(i32::from(settings.volume) - VOLUME_MIN) / f64::from(VOLUME_MAX - VOLUME_MIN)
+        }
+        _ => 0.0,
+    };
+    if frac.is_finite() {
+        (frac as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// Which-key-capture state machine. `Closed` draws nothing and takes no
 /// input; `Open` shows the rows; `AwaitingKey` is capture mode for one
 /// action — the next key press is evaluated as that action's new binding.
@@ -204,6 +362,7 @@ pub struct MenuMessage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsMenu {
     pub state: MenuState,
+    pub category: SettingsCategory,
     pub message: Option<MenuMessage>,
 }
 
@@ -217,8 +376,28 @@ impl SettingsMenu {
     pub fn new() -> Self {
         Self {
             state: MenuState::Closed,
+            category: SettingsCategory::Graphics,
             message: None,
         }
+    }
+
+    /// Switch the active settings category. Cancels any pending keybind capture
+    /// when changing categories so capture never leaks across tabs.
+    pub fn set_category(&mut self, category: SettingsCategory) {
+        if self.category != category {
+            self.category = category;
+            self.cancel_capture();
+        }
+    }
+
+    /// Cycle forward to the next category tab.
+    pub fn next_category(&mut self) {
+        self.set_category(self.category.next());
+    }
+
+    /// Cycle backward to the previous category tab.
+    pub fn prev_category(&mut self) {
+        self.set_category(self.category.prev());
     }
 
     /// Whether the menu occupies the screen and consumes input
@@ -358,6 +537,152 @@ pub fn hovered_row(cursor: (f32, f32), surface_w: u32, surface_h: u32) -> Option
             row_rect(surface_w, surface_h, index).is_some_and(|rect| hit_test(cursor, rect))
         })
         .map(|index| ROWS[index])
+}
+
+/// Inner content x edge (centered, clamped at 0 on narrow surfaces).
+fn settings_content_x(surface_w: u32) -> f32 {
+    ((surface_w as f32 - MENU_WIDTH) / 2.0).max(0.0)
+}
+
+/// Number of visual row slots reserved for `category` (at least
+/// [`SETTINGS_MIN_BODY_ROWS`] so sparse tabs stay balanced).
+fn category_body_slots(category: SettingsCategory) -> usize {
+    category.rows().len().max(SETTINGS_MIN_BODY_ROWS)
+}
+
+/// Vertical height of the row list area for `category`.
+fn category_body_height(category: SettingsCategory) -> f32 {
+    let count = category_body_slots(category);
+    count as f32 * SETTINGS_ROW_HEIGHT + count.saturating_sub(1) as f32 * SETTINGS_ROW_GAP
+}
+
+/// Top edge of the category tab bar.
+fn tabs_top() -> f32 {
+    MENU_TOP + SETTINGS_HEADER_HEIGHT + 10.0
+}
+
+/// Top edge of row 0 inside the active category.
+fn rows_top() -> f32 {
+    tabs_top() + TAB_BAR_HEIGHT + 12.0
+}
+
+/// Outer panel rect for the categorized Settings screen.
+pub fn settings_panel_rect(surface_w: u32, _surface_h: u32, category: SettingsCategory) -> Rect {
+    let x = settings_content_x(surface_w) - MENU_PAD;
+    let y = MENU_TOP;
+    let width = MENU_WIDTH + 2.0 * MENU_PAD;
+    let body_h = category_body_height(category);
+    let notice_top = rows_top() + body_h + 10.0;
+    let close_top = notice_top + SETTINGS_NOTICE_HEIGHT + 10.0;
+    let bottom = close_top + SETTINGS_CLOSE_HEIGHT + MENU_PAD;
+    (x, y, width, bottom - y)
+}
+
+/// Rect for category tab `category` in the 4-tab bar.
+pub fn tab_rect(surface_w: u32, _surface_h: u32, category: SettingsCategory) -> Rect {
+    let idx = SettingsCategory::ALL
+        .iter()
+        .position(|&c| c == category)
+        .unwrap_or(0);
+    let count = SettingsCategory::ALL.len() as f32;
+    let total_gaps = (SettingsCategory::ALL.len() - 1) as f32 * TAB_GAP;
+    let tab_w = (MENU_WIDTH - total_gaps) / count;
+    let x = settings_content_x(surface_w) + idx as f32 * (tab_w + TAB_GAP);
+    (x, tabs_top(), tab_w, TAB_BAR_HEIGHT)
+}
+
+/// Rect for row `index` inside `category`, or `None` if out of range.
+pub fn category_row_rect(
+    surface_w: u32,
+    _surface_h: u32,
+    category: SettingsCategory,
+    index: usize,
+) -> Option<Rect> {
+    if index >= category.rows().len() {
+        return None;
+    }
+    let x = settings_content_x(surface_w);
+    let y = rows_top() + index as f32 * (SETTINGS_ROW_HEIGHT + SETTINGS_ROW_GAP);
+    Some((x, y, MENU_WIDTH, SETTINGS_ROW_HEIGHT))
+}
+
+/// Rect for the `[-]` stepper button inside a stepped setting row.
+pub fn step_down_rect(row_rect: Rect) -> Rect {
+    let (rx, ry, rw, rh) = row_rect;
+    let btn_h = (rh - 8.0).max(16.0);
+    let y = ry + (rh - btn_h) * 0.5;
+    let x = (rx + rw - 290.0).max(rx + 4.0);
+    (x, y, STEP_BTN_WIDTH.min(rw * 0.25), btn_h)
+}
+
+/// Rect for the `[+]` stepper button inside a stepped setting row.
+pub fn step_up_rect(row_rect: Rect) -> Rect {
+    let (rx, ry, rw, rh) = row_rect;
+    let btn_h = (rh - 8.0).max(16.0);
+    let y = ry + (rh - btn_h) * 0.5;
+    let x = (rx + rw - 116.0).max(rx + 4.0);
+    (x, y, STEP_BTN_WIDTH.min(rw * 0.25), btn_h)
+}
+
+/// Rect for the slider track between `[-]` and `[+]` inside a stepped row.
+pub fn slider_track_rect(row_rect: Rect) -> Rect {
+    let down = step_down_rect(row_rect);
+    let up = step_up_rect(row_rect);
+    let left = down.0 + down.2 + 6.0;
+    let right = (up.0 - 6.0).max(left);
+    let track_h = 12.0_f32.min(row_rect.3 - 8.0).max(4.0);
+    let y = row_rect.1 + (row_rect.3 - track_h) * 0.5;
+    (left, y, right - left, track_h)
+}
+
+/// Rect for the transient hint/warning callout banner below the rows.
+pub fn notice_rect(surface_w: u32, _surface_h: u32, category: SettingsCategory) -> Rect {
+    let x = settings_content_x(surface_w);
+    let y = rows_top() + category_body_height(category) + 10.0;
+    (x, y, MENU_WIDTH, SETTINGS_NOTICE_HEIGHT)
+}
+
+/// Rect for the pinned Close Menu footer button.
+pub fn close_button_rect(surface_w: u32, surface_h: u32, category: SettingsCategory) -> Rect {
+    let x = settings_content_x(surface_w);
+    let (_, ny, _, nh) = notice_rect(surface_w, surface_h, category);
+    (x, ny + nh + 10.0, MENU_WIDTH, SETTINGS_CLOSE_HEIGHT)
+}
+
+/// Hit-test the categorized Settings screen: tabs, `[-]` / `[+]` steppers,
+/// row bodies, and the Close button.
+pub fn hovered_settings_target(
+    cursor: (f32, f32),
+    surface_w: u32,
+    surface_h: u32,
+    category: SettingsCategory,
+) -> Option<SettingsTarget> {
+    for &tab in &SettingsCategory::ALL {
+        if hit_test(cursor, tab_rect(surface_w, surface_h, tab)) {
+            return Some(SettingsTarget::Tab(tab));
+        }
+    }
+    for (index, &row) in category.rows().iter().enumerate() {
+        let Some(rect) = category_row_rect(surface_w, surface_h, category, index) else {
+            continue;
+        };
+        if !hit_test(cursor, rect) {
+            continue;
+        }
+        if is_stepped_row(row) {
+            if hit_test(cursor, step_down_rect(rect)) {
+                return Some(SettingsTarget::StepDown(row));
+            }
+            if hit_test(cursor, step_up_rect(rect)) {
+                return Some(SettingsTarget::StepUp(row));
+            }
+        }
+        return Some(SettingsTarget::Row(row));
+    }
+    if hit_test(cursor, close_button_rect(surface_w, surface_h, category)) {
+        return Some(SettingsTarget::Row(MenuRow::Close));
+    }
+    None
 }
 
 /// Clamp a sensitivity value to [`SENSITIVITY_MIN`, `SENSITIVITY_MAX`].
@@ -1047,5 +1372,140 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].key, KeyCode::KeyZ);
         assert_eq!(conflicts[0].actions.len(), 7);
+    }
+
+    // --- categorized settings ---
+
+    #[test]
+    fn categories_partition_every_non_close_row_and_wrap() {
+        let mut seen = Vec::new();
+        for cat in SettingsCategory::ALL {
+            assert!(!cat.label().is_empty());
+            assert!(!cat.hint().is_empty());
+            seen.extend_from_slice(cat.rows());
+        }
+        for row in ROWS {
+            if row != MenuRow::Close {
+                assert!(seen.contains(&row), "missing row {row:?} in categories");
+            }
+        }
+        assert_eq!(seen.len(), ROW_COUNT - 1);
+
+        assert_eq!(
+            SettingsCategory::Graphics.next(),
+            SettingsCategory::Controls
+        );
+        assert_eq!(SettingsCategory::Controls.next(), SettingsCategory::Audio);
+        assert_eq!(SettingsCategory::Audio.next(), SettingsCategory::Packs);
+        assert_eq!(SettingsCategory::Packs.next(), SettingsCategory::Graphics);
+        assert_eq!(SettingsCategory::Graphics.prev(), SettingsCategory::Packs);
+    }
+
+    #[test]
+    fn switching_categories_cancels_pending_capture() {
+        let mut menu = SettingsMenu::new();
+        menu.open();
+        menu.set_category(SettingsCategory::Controls);
+        menu.begin_rebind(BindAction::Forward);
+        assert_eq!(menu.awaiting_action(), Some(BindAction::Forward));
+
+        // Same category is a no-op.
+        menu.set_category(SettingsCategory::Controls);
+        assert_eq!(menu.awaiting_action(), Some(BindAction::Forward));
+
+        // Switching tabs cancels capture cleanly.
+        menu.next_category();
+        assert_eq!(menu.category, SettingsCategory::Audio);
+        assert_eq!(menu.awaiting_action(), None);
+        assert!(menu.is_open());
+    }
+
+    #[test]
+    fn categorized_settings_fit_inside_720p_and_hit_test_tabs_steppers_and_close() {
+        for cat in SettingsCategory::ALL {
+            let panel = settings_panel_rect(SW, SH, cat);
+            assert!(panel.0 >= 0.0 && panel.1 >= 0.0);
+            assert!(
+                panel.1 + panel.3 <= SH as f32,
+                "{cat:?} bottom {} exceeds 720p",
+                panel.1 + panel.3
+            );
+
+            // Tab hit-test
+            let t = tab_rect(SW, SH, cat);
+            assert_eq!(
+                hovered_settings_target(
+                    (t.0 + t.2 * 0.5, t.1 + t.3 * 0.5),
+                    SW,
+                    SH,
+                    SettingsCategory::Graphics
+                ),
+                Some(SettingsTarget::Tab(cat))
+            );
+
+            // Close button hit-test
+            let close = close_button_rect(SW, SH, cat);
+            assert_eq!(
+                hovered_settings_target(
+                    (close.0 + close.2 * 0.5, close.1 + close.3 * 0.5),
+                    SW,
+                    SH,
+                    cat
+                ),
+                Some(SettingsTarget::Row(MenuRow::Close))
+            );
+
+            // Row & stepper hit-tests
+            for (idx, &row) in cat.rows().iter().enumerate() {
+                let r = category_row_rect(SW, SH, cat, idx).unwrap();
+                assert_eq!(
+                    hovered_settings_target((r.0 + 12.0, r.1 + r.3 * 0.5), SW, SH, cat),
+                    Some(SettingsTarget::Row(row))
+                );
+                if is_stepped_row(row) {
+                    let down = step_down_rect(r);
+                    let up = step_up_rect(r);
+                    let slider = slider_track_rect(r);
+                    assert!(down.0 + down.2 <= slider.0);
+                    assert!(slider.0 + slider.2 <= up.0);
+                    assert_eq!(
+                        hovered_settings_target(
+                            (down.0 + down.2 * 0.5, down.1 + down.3 * 0.5),
+                            SW,
+                            SH,
+                            cat
+                        ),
+                        Some(SettingsTarget::StepDown(row))
+                    );
+                    assert_eq!(
+                        hovered_settings_target(
+                            (up.0 + up.2 * 0.5, up.1 + up.3 * 0.5),
+                            SW,
+                            SH,
+                            cat
+                        ),
+                        Some(SettingsTarget::StepUp(row))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stepped_fraction_stays_in_unit_range() {
+        let defaults = Settings::default();
+        for row in [
+            MenuRow::Fov,
+            MenuRow::RenderDistance,
+            MenuRow::MouseSensitivity,
+            MenuRow::Volume,
+            MenuRow::Fullscreen,
+        ] {
+            let f = stepped_fraction(row, &defaults);
+            assert!(
+                (0.0..=1.0).contains(&f),
+                "{row:?} fraction out of range: {f}"
+            );
+        }
     }
 }
