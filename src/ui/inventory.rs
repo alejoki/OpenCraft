@@ -84,13 +84,13 @@ const PANEL_CONTENT_H: f32 = if CRAFT_H > SLOTS_H { CRAFT_H } else { SLOTS_H };
 const PANEL_W: f32 = 2.0 * PANEL_PAD + SLOTS_W + COLUMN_GAP + CRAFT_W;
 const PANEL_H: f32 = SLOTS_TOP + PANEL_CONTENT_H + FOOTER_HEIGHT + PANEL_PAD;
 
-const PANEL_COLOR: [f32; 4] = [0.07, 0.07, 0.09, 0.94];
+const PANEL_COLOR: [f32; 4] = super::theme::PANEL_BG;
 /// Subtle divider tint for [`InventoryLayout::hotbar_separator`]: lighter than
 /// the panel and the slot outlines so it reads as a rule, not another slot.
-pub const SEPARATOR_COLOR: [f32; 4] = [0.34, 0.35, 0.40, 1.0];
-const SLOT_COLOR: [f32; 4] = [0.20, 0.20, 0.24, 1.0];
-const GRID_COLOR: [f32; 4] = [0.17, 0.18, 0.21, 1.0];
-const RESULT_COLOR: [f32; 4] = [0.28, 0.25, 0.14, 1.0];
+pub const SEPARATOR_COLOR: [f32; 4] = super::theme::DIVIDER;
+const SLOT_COLOR: [f32; 4] = super::theme::SLOT_BG;
+const GRID_COLOR: [f32; 4] = super::theme::SLOT_GRID_BG;
+const RESULT_COLOR: [f32; 4] = super::theme::SLOT_RESULT_BG;
 
 // ---------------------------------------------------------------------------
 // Mode + screen state

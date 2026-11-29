@@ -7,6 +7,7 @@ pub mod item_icon;
 pub mod lifecycle;
 pub mod logo;
 pub mod menu;
+pub mod menu_view;
 pub mod packs;
 pub mod palette;
 pub mod quad;
@@ -14,6 +15,7 @@ pub mod screens;
 pub mod selection;
 pub mod text;
 pub mod text_input;
+pub mod theme;
 
 pub use inventory::{
     hit_test as hit_test_inventory, item_color, layout as inventory_layout, screen_labels,
@@ -33,14 +35,14 @@ pub use packs::{
 pub use palette::{PaletteEntry, PaletteLayout, PaletteScreen, MAX_PALETTE_LABELS};
 pub use screens::{
     death_panel_rect, death_row_rect, delete_prompt_line, format_modified_secs, format_row_line,
-    hovered_death_row, hovered_load_target, hovered_main_menu_row, hovered_new_game_target,
-    hovered_pause_row, load_back_rect, load_cancel_rect, load_confirm_rect, load_delete_rect,
-    load_panel_rect, load_play_rect, load_row_rect, main_menu_panel_rect, main_menu_row_rect,
-    new_game_panel_rect, new_game_row_lines, new_game_row_rect, pause_panel_rect, pause_row_rect,
-    screen_key_action, validate_create, DeathRow, FocusField, LoadScreen, LoadTarget, MainMenuRow,
-    NewGameFormError, NewGameScreen, NewGameTarget, PauseRow, ScreenKeyAction, DEATH_ROWS,
-    DEATH_TITLE, LOAD_SCREEN_WIDTH, MAIN_MENU_ROWS, NEW_GAME_ROWS, PAUSE_ROWS, SCREEN_WIDTH,
-    SEED_MAX_CHARS,
+    hovered_death_row, hovered_load_target, hovered_load_target_scrolled, hovered_main_menu_row,
+    hovered_new_game_target, hovered_pause_row, load_back_rect, load_cancel_rect,
+    load_confirm_rect, load_delete_rect, load_panel_rect, load_play_rect, load_row_rect,
+    main_menu_panel_rect, main_menu_row_rect, new_game_panel_rect, new_game_row_lines,
+    new_game_row_rect, pause_panel_rect, pause_row_rect, screen_key_action, validate_create,
+    DeathRow, FocusField, LoadScreen, LoadTarget, MainMenuRow, NewGameFormError, NewGameScreen,
+    NewGameTarget, PauseRow, ScreenKeyAction, DEATH_ROWS, DEATH_TITLE, LOAD_MAX_VISIBLE,
+    LOAD_SCREEN_WIDTH, MAIN_MENU_ROWS, NEW_GAME_ROWS, PAUSE_ROWS, SCREEN_WIDTH, SEED_MAX_CHARS,
 };
 pub use text_input::{TextInput, TextInputAction, TextInputOutcome};
 
@@ -49,7 +51,7 @@ use opencraft_gfx::context::RenderContext;
 use opencraft_gfx::pipeline::UiPass;
 
 pub use quad::{Quad, QuadRenderer};
-pub use text::{StatsOverlay, FONT_SIZE, LINE_HEIGHT};
+pub use text::{default_font_system, StatsOverlay, DEFAULT_FONT_FAMILY, FONT_SIZE, LINE_HEIGHT};
 
 use item_icon::{IconRenderer, IconVertex};
 
@@ -57,7 +59,8 @@ use item_icon::{IconRenderer, IconVertex};
 /// (tint/panels/buttons), the optional pack logo, plus the glyphon text
 /// renderer.
 ///
-/// Created once at startup: `FontSystem::new()` scans system fonts, which is
+/// Created once at startup: [`default_font_system`] scans system fallback
+/// fonts and registers the bundled voxel default font (`Monocraft`), which is
 /// too expensive to do per frame.
 pub struct UiRenderer {
     pub font_system: glyphon::FontSystem,
@@ -97,7 +100,7 @@ impl UiRenderer {
             None,
         );
         Self {
-            font_system: glyphon::FontSystem::new(),
+            font_system: text::default_font_system(),
             swash_cache: glyphon::SwashCache::new(),
             atlas,
             text_renderer,
@@ -186,8 +189,9 @@ impl UiRenderer {
     ) {
         match quad {
             Some(quad) => {
+                let frame = theme::tooltip_frame_quads((quad.x, quad.y, quad.w, quad.h));
                 self.tooltip_quad_renderer
-                    .set_quads(device, &[quad], surface_w, surface_h)
+                    .set_quads(device, &frame, surface_w, surface_h);
             }
             None => self
                 .tooltip_quad_renderer

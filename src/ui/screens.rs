@@ -23,7 +23,6 @@ use winit::keyboard::KeyCode;
 use super::lifecycle::LifecycleScreen;
 use super::menu::{hit_test, MenuMessage, Rect, MENU_PAD, MENU_TOP, MESSAGE_TICKS};
 use super::text_input::{TextInput, TextInputAction, TextInputOutcome};
-use super::LINE_HEIGHT;
 use crate::player::combat::DamageCause;
 use crate::player::survival::GameMode;
 use crate::world::catalog::{
@@ -31,16 +30,27 @@ use crate::world::catalog::{
     PendingDelete, RowStatus, WorldNameError, MAX_WORLD_NAME_LEN,
 };
 
-/// Panel width in px for the main-menu, pause, and new-game screens.
-/// Matches `menu::MENU_WIDTH` so all simple screens share one visual
-/// width; wide enough for "Mouse Sensitivity: 0.0022"-style lines at
-/// `FONT_SIZE` 18.
-pub const SCREEN_WIDTH: f32 = 360.0;
+/// Panel width in px for the main-menu, pause, death, and new-game screens.
+pub const SCREEN_WIDTH: f32 = 420.0;
 /// Wider panel width in px for the load screen (name + date + Play and
-/// Delete action targets on one row).
-pub const LOAD_SCREEN_WIDTH: f32 = 520.0;
-/// Width in px of each load-row action target (Play, Delete).
-pub const ACTION_WIDTH: f32 = 96.0;
+/// Delete action buttons on one row).
+pub const LOAD_SCREEN_WIDTH: f32 = 620.0;
+/// Width in px of each load-row action button (Play, Delete).
+pub const ACTION_WIDTH: f32 = 78.0;
+/// Horizontal gap between adjacent action buttons on a load row.
+pub const ACTION_GAP: f32 = 6.0;
+/// Height in px of standard screen buttons / fields.
+pub const SCREEN_ROW_HEIGHT: f32 = 38.0;
+/// Vertical gap between standard screen buttons / fields.
+pub const SCREEN_ROW_GAP: f32 = 8.0;
+/// Header bar height on modal screens (Pause, Death, New Game, Load Game).
+pub const SCREEN_HEADER_HEIGHT: f32 = 42.0;
+/// Height in px of one catalog row card on the Load screen.
+pub const LOAD_ROW_HEIGHT: f32 = 36.0;
+/// Vertical gap between catalog row cards on the Load screen.
+pub const LOAD_ROW_GAP: f32 = 6.0;
+/// Maximum number of catalog rows shown at once before scrolling.
+pub const LOAD_MAX_VISIBLE: usize = 8;
 /// Maximum seed-field length in `char`s (a small, UI-friendly bound; the
 /// seed is hashed via FNV-1a, so any length would work).
 pub const SEED_MAX_CHARS: usize = 48;
@@ -166,30 +176,57 @@ fn centered_x(surface_w: u32, width: f32) -> f32 {
     ((surface_w as f32 - width) / 2.0).max(0.0)
 }
 
-/// Top edge of row `index`: top-anchored under the stats overlay, same
-/// as `menu::row_rect`.
+/// Top edge of row `index` in a headerless screen (Main Menu).
 fn row_y(index: usize) -> f32 {
-    MENU_TOP + MENU_PAD + index as f32 * LINE_HEIGHT
+    MENU_TOP + MENU_PAD + index as f32 * (SCREEN_ROW_HEIGHT + SCREEN_ROW_GAP)
 }
 
-/// Rect of row `index` in a fixed-width, fixed-count screen.
+/// Top edge of row `index` in a screen with a [`SCREEN_HEADER_HEIGHT`] header.
+fn header_row_y(index: usize) -> f32 {
+    MENU_TOP + SCREEN_HEADER_HEIGHT + MENU_PAD + index as f32 * (SCREEN_ROW_HEIGHT + SCREEN_ROW_GAP)
+}
+
+/// Rect of row `index` in a headerless fixed-width screen.
 fn fixed_row_rect(surface_w: u32, index: usize, width: f32) -> Rect {
     (
         centered_x(surface_w, width),
         row_y(index),
         width,
-        LINE_HEIGHT,
+        SCREEN_ROW_HEIGHT,
     )
 }
 
-/// Panel rect behind `row_count` fixed-width rows (rows plus
-/// `MENU_PAD` padding on every side), same shape as `menu::panel_rect`.
+/// Rect of row `index` in a headered fixed-width screen.
+fn header_fixed_row_rect(surface_w: u32, index: usize, width: f32) -> Rect {
+    (
+        centered_x(surface_w, width),
+        header_row_y(index),
+        width,
+        SCREEN_ROW_HEIGHT,
+    )
+}
+
+/// Panel rect behind `row_count` headerless rows.
 fn fixed_panel_rect(surface_w: u32, width: f32, row_count: usize) -> Rect {
+    let body_h =
+        row_count as f32 * SCREEN_ROW_HEIGHT + row_count.saturating_sub(1) as f32 * SCREEN_ROW_GAP;
     (
         centered_x(surface_w, width) - MENU_PAD,
         MENU_TOP,
         width + 2.0 * MENU_PAD,
-        2.0 * MENU_PAD + row_count as f32 * LINE_HEIGHT,
+        2.0 * MENU_PAD + body_h,
+    )
+}
+
+/// Panel rect behind a header bar plus `row_count` spaced rows.
+fn header_panel_rect(surface_w: u32, width: f32, row_count: usize) -> Rect {
+    let body_h =
+        row_count as f32 * SCREEN_ROW_HEIGHT + row_count.saturating_sub(1) as f32 * SCREEN_ROW_GAP;
+    (
+        centered_x(surface_w, width) - MENU_PAD,
+        MENU_TOP,
+        width + 2.0 * MENU_PAD,
+        SCREEN_HEADER_HEIGHT + 2.0 * MENU_PAD + body_h,
     )
 }
 
@@ -221,13 +258,13 @@ pub fn hovered_main_menu_row(
 /// Geometry of pause row `index`, or `None` out of range.
 pub fn pause_row_rect(surface_w: u32, surface_h: u32, index: usize) -> Option<Rect> {
     let _ = surface_h;
-    (index < PAUSE_ROW_COUNT).then(|| fixed_row_rect(surface_w, index, SCREEN_WIDTH))
+    (index < PAUSE_ROW_COUNT).then(|| header_fixed_row_rect(surface_w, index, SCREEN_WIDTH))
 }
 
 /// The dark panel rect behind all pause rows.
 pub fn pause_panel_rect(surface_w: u32, surface_h: u32) -> Rect {
     let _ = surface_h;
-    fixed_panel_rect(surface_w, SCREEN_WIDTH, PAUSE_ROW_COUNT)
+    header_panel_rect(surface_w, SCREEN_WIDTH, PAUSE_ROW_COUNT)
 }
 
 /// Which pause row the cursor is over, if any.
@@ -239,19 +276,23 @@ pub fn hovered_pause_row(cursor: (f32, f32), surface_w: u32, surface_h: u32) -> 
         .map(|index| PAUSE_ROWS[index])
 }
 
-/// Geometry of death row `index`, or `None` out of range. The title occupies
-/// text line 0 and the cause line text line 1, so row 0 sits on text line 2
-/// and row 1 on line 3.
-pub fn death_row_rect(surface_w: u32, surface_h: u32, index: usize) -> Option<Rect> {
-    let _ = surface_h;
-    (index < DEATH_ROW_COUNT).then(|| fixed_row_rect(surface_w, index + 2, SCREEN_WIDTH))
+/// Geometry of the death-screen cause strip (sits directly under the header).
+pub fn death_cause_rect(surface_w: u32) -> Rect {
+    header_fixed_row_rect(surface_w, 0, SCREEN_WIDTH)
 }
 
-/// The dark panel rect behind the death title, the cause line, and all death
+/// Geometry of death row `index`, or `None` out of range. The header holds
+/// `"YOU DIED"`, slot 0 holds the cause strip, and row 0 starts on slot 1.
+pub fn death_row_rect(surface_w: u32, surface_h: u32, index: usize) -> Option<Rect> {
+    let _ = surface_h;
+    (index < DEATH_ROW_COUNT).then(|| header_fixed_row_rect(surface_w, index + 1, SCREEN_WIDTH))
+}
+
+/// The dark panel rect behind the death header, the cause line, and all death
 /// rows.
 pub fn death_panel_rect(surface_w: u32, surface_h: u32) -> Rect {
     let _ = surface_h;
-    fixed_panel_rect(surface_w, SCREEN_WIDTH, DEATH_ROW_COUNT + 2)
+    header_panel_rect(surface_w, SCREEN_WIDTH, DEATH_ROW_COUNT + 1)
 }
 
 /// Which death row the cursor is over, if any.
@@ -324,13 +365,13 @@ impl NewGameTarget {
 /// Geometry of new-game row `index`, or `None` out of range.
 pub fn new_game_row_rect(surface_w: u32, surface_h: u32, index: usize) -> Option<Rect> {
     let _ = surface_h;
-    (index < NEW_GAME_ROW_COUNT).then(|| fixed_row_rect(surface_w, index, SCREEN_WIDTH))
+    (index < NEW_GAME_ROW_COUNT).then(|| header_fixed_row_rect(surface_w, index, SCREEN_WIDTH))
 }
 
 /// The dark panel rect behind all new-game rows.
 pub fn new_game_panel_rect(surface_w: u32, surface_h: u32) -> Rect {
     let _ = surface_h;
-    fixed_panel_rect(surface_w, SCREEN_WIDTH, NEW_GAME_ROW_COUNT)
+    header_panel_rect(surface_w, SCREEN_WIDTH, NEW_GAME_ROW_COUNT)
 }
 
 /// Which new-game target the cursor is over, if any.
@@ -384,91 +425,157 @@ impl LoadTarget {
     }
 }
 
-/// Geometry of catalog row `index` (the full row including its action
-/// targets), or `None` when `index >= row_count`.
+/// Number of visible catalog slots reserved in the Load panel (1 empty-state
+/// slot when `row_count == 0`, capped at [`LOAD_MAX_VISIBLE`]).
+pub fn load_visible_slots(row_count: usize) -> usize {
+    row_count.clamp(1, LOAD_MAX_VISIBLE)
+}
+
+fn load_row_y(visible_index: usize) -> f32 {
+    MENU_TOP
+        + SCREEN_HEADER_HEIGHT
+        + MENU_PAD
+        + visible_index as f32 * (LOAD_ROW_HEIGHT + LOAD_ROW_GAP)
+}
+
+fn load_footer_y(row_count: usize, footer_slot: usize) -> f32 {
+    let slots = load_visible_slots(row_count);
+    let rows_bottom = load_row_y(0)
+        + slots as f32 * LOAD_ROW_HEIGHT
+        + slots.saturating_sub(1) as f32 * LOAD_ROW_GAP;
+    rows_bottom + SCREEN_ROW_GAP + footer_slot as f32 * (SCREEN_ROW_HEIGHT + SCREEN_ROW_GAP)
+}
+
+/// Geometry of visible catalog row `visible_index`, or `None` when
+/// `visible_index >= visible_count`.
 pub fn load_row_rect(
     surface_w: u32,
     surface_h: u32,
-    index: usize,
-    row_count: usize,
+    visible_index: usize,
+    visible_count: usize,
 ) -> Option<Rect> {
     let _ = surface_h;
-    (index < row_count).then(|| fixed_row_rect(surface_w, index, LOAD_SCREEN_WIDTH))
+    (visible_index < visible_count).then(|| {
+        (
+            centered_x(surface_w, LOAD_SCREEN_WIDTH),
+            load_row_y(visible_index),
+            LOAD_SCREEN_WIDTH,
+            LOAD_ROW_HEIGHT,
+        )
+    })
 }
 
-/// The Play sub-target rect of catalog row `index` (right-aligned inside
-/// the row, `ACTION_WIDTH` wide). Valid for `index < row_count`; the
-/// caller checks the row exists.
-pub fn load_play_rect(surface_w: u32, index: usize) -> Rect {
-    let x = centered_x(surface_w, LOAD_SCREEN_WIDTH) + LOAD_SCREEN_WIDTH - 2.0 * ACTION_WIDTH;
-    (x, row_y(index), ACTION_WIDTH, LINE_HEIGHT)
+/// The Play sub-target button rect of visible catalog row `visible_index`.
+pub fn load_play_rect(surface_w: u32, visible_index: usize) -> Rect {
+    let x = centered_x(surface_w, LOAD_SCREEN_WIDTH) + LOAD_SCREEN_WIDTH
+        - 8.0
+        - 2.0 * ACTION_WIDTH
+        - ACTION_GAP;
+    (
+        x,
+        load_row_y(visible_index) + 4.0,
+        ACTION_WIDTH,
+        LOAD_ROW_HEIGHT - 8.0,
+    )
 }
 
-/// The Delete sub-target rect of catalog row `index` (right-aligned,
-/// adjacent to Play). Valid for `index < row_count`.
-pub fn load_delete_rect(surface_w: u32, index: usize) -> Rect {
-    let x = centered_x(surface_w, LOAD_SCREEN_WIDTH) + LOAD_SCREEN_WIDTH - ACTION_WIDTH;
-    (x, row_y(index), ACTION_WIDTH, LINE_HEIGHT)
+/// The Delete sub-target button rect of visible catalog row `visible_index`.
+pub fn load_delete_rect(surface_w: u32, visible_index: usize) -> Rect {
+    let x = centered_x(surface_w, LOAD_SCREEN_WIDTH) + LOAD_SCREEN_WIDTH - 8.0 - ACTION_WIDTH;
+    (
+        x,
+        load_row_y(visible_index) + 4.0,
+        ACTION_WIDTH,
+        LOAD_ROW_HEIGHT - 8.0,
+    )
 }
 
-/// The Back row rect: one row below the catalog list (index
-/// `row_count`).
+/// The Back row rect below the visible catalog list.
 pub fn load_back_rect(surface_w: u32, row_count: usize) -> Rect {
-    fixed_row_rect(surface_w, row_count, LOAD_SCREEN_WIDTH)
+    (
+        centered_x(surface_w, LOAD_SCREEN_WIDTH),
+        load_footer_y(row_count, 0),
+        LOAD_SCREEN_WIDTH,
+        SCREEN_ROW_HEIGHT,
+    )
 }
 
-/// The confirm row rect (index `row_count + 1`). Geometry always
-/// exists; the event loop only shows/hit-tests it while a delete is
-/// pending.
+/// The confirm row rect (shown while a delete is pending).
 pub fn load_confirm_rect(surface_w: u32, row_count: usize) -> Rect {
-    fixed_row_rect(surface_w, row_count + 1, LOAD_SCREEN_WIDTH)
+    (
+        centered_x(surface_w, LOAD_SCREEN_WIDTH),
+        load_footer_y(row_count, 1),
+        LOAD_SCREEN_WIDTH,
+        SCREEN_ROW_HEIGHT,
+    )
 }
 
-/// The cancel row rect (index `row_count + 2`). Geometry always exists;
-/// shown only while a delete is pending.
+/// The cancel row rect (shown while a delete is pending).
 pub fn load_cancel_rect(surface_w: u32, row_count: usize) -> Rect {
-    fixed_row_rect(surface_w, row_count + 2, LOAD_SCREEN_WIDTH)
+    (
+        centered_x(surface_w, LOAD_SCREEN_WIDTH),
+        load_footer_y(row_count, 2),
+        LOAD_SCREEN_WIDTH,
+        SCREEN_ROW_HEIGHT,
+    )
 }
 
-/// The dark panel rect behind the catalog rows plus the back, confirm,
-/// and cancel slots.
+/// The dark panel rect behind the visible catalog rows plus the back,
+/// confirm, and cancel slots.
 pub fn load_panel_rect(surface_w: u32, row_count: usize) -> Rect {
-    fixed_panel_rect(surface_w, LOAD_SCREEN_WIDTH, row_count + 3)
+    let (_, cy, _, ch) = load_cancel_rect(surface_w, row_count);
+    (
+        centered_x(surface_w, LOAD_SCREEN_WIDTH) - MENU_PAD,
+        MENU_TOP,
+        LOAD_SCREEN_WIDTH + 2.0 * MENU_PAD,
+        cy + ch + MENU_PAD - MENU_TOP,
+    )
 }
 
-/// Which load-screen target the cursor is over, if any. Play and Delete
-/// are checked before the row itself (they are sub-rects of the row, so
-/// the half-open convention makes the boundary between them land in
-/// Delete).
+/// Scrolled hit-test on the Load screen. Maps visible row clicks back to
+/// absolute catalog indices (`scroll + visible_index`).
+pub fn hovered_load_target_scrolled(
+    cursor: (f32, f32),
+    surface_w: u32,
+    surface_h: u32,
+    scroll: usize,
+    total_rows: usize,
+) -> Option<LoadTarget> {
+    let visible = total_rows.saturating_sub(scroll).min(LOAD_MAX_VISIBLE);
+    for vis_idx in 0..visible {
+        let abs_idx = scroll + vis_idx;
+        if hit_test(cursor, load_play_rect(surface_w, vis_idx)) {
+            return Some(LoadTarget::Play(abs_idx));
+        }
+        if hit_test(cursor, load_delete_rect(surface_w, vis_idx)) {
+            return Some(LoadTarget::Delete(abs_idx));
+        }
+        if load_row_rect(surface_w, surface_h, vis_idx, visible)
+            .is_some_and(|r| hit_test(cursor, r))
+        {
+            return Some(LoadTarget::Row(abs_idx));
+        }
+    }
+    if hit_test(cursor, load_back_rect(surface_w, total_rows)) {
+        return Some(LoadTarget::Back);
+    }
+    if hit_test(cursor, load_confirm_rect(surface_w, total_rows)) {
+        return Some(LoadTarget::ConfirmDelete);
+    }
+    if hit_test(cursor, load_cancel_rect(surface_w, total_rows)) {
+        return Some(LoadTarget::CancelDelete);
+    }
+    None
+}
+
+/// Which load-screen target the cursor is over (unscrolled `scroll == 0`).
 pub fn hovered_load_target(
     cursor: (f32, f32),
     surface_w: u32,
     surface_h: u32,
     row_count: usize,
 ) -> Option<LoadTarget> {
-    for index in 0..row_count {
-        if hit_test(cursor, load_play_rect(surface_w, index)) {
-            return Some(LoadTarget::Play(index));
-        }
-        if hit_test(cursor, load_delete_rect(surface_w, index)) {
-            return Some(LoadTarget::Delete(index));
-        }
-        if load_row_rect(surface_w, surface_h, index, row_count)
-            .is_some_and(|r| hit_test(cursor, r))
-        {
-            return Some(LoadTarget::Row(index));
-        }
-    }
-    if hit_test(cursor, load_back_rect(surface_w, row_count)) {
-        return Some(LoadTarget::Back);
-    }
-    if hit_test(cursor, load_confirm_rect(surface_w, row_count)) {
-        return Some(LoadTarget::ConfirmDelete);
-    }
-    if hit_test(cursor, load_cancel_rect(surface_w, row_count)) {
-        return Some(LoadTarget::CancelDelete);
-    }
-    None
+    hovered_load_target_scrolled(cursor, surface_w, surface_h, 0, row_count)
 }
 
 // ---------------------------------------------------------------------------
@@ -782,6 +889,7 @@ pub struct LoadScreen {
     rows: Vec<CatalogRow>,
     confirmation: DeleteConfirmation,
     pending_delete: Option<usize>,
+    scroll: usize,
 }
 
 impl LoadScreen {
@@ -791,16 +899,38 @@ impl LoadScreen {
             rows: Vec::new(),
             confirmation: DeleteConfirmation::new(),
             pending_delete: None,
+            scroll: 0,
         }
     }
 
     /// Replace the catalog rows (entering or refreshing the screen).
-    /// Any pending delete is cancelled: after a refresh the old row
-    /// identity may be stale, and a delete must never fire from stale
-    /// confirmation state.
+    /// Any pending delete is cancelled and scroll resets to 0.
     pub fn set_rows(&mut self, rows: Vec<CatalogRow>) {
         self.rows = rows;
+        self.scroll = 0;
         self.cancel_delete();
+    }
+
+    /// First visible row index in the scrolled catalog window.
+    pub fn scroll(&self) -> usize {
+        self.scroll
+    }
+
+    /// Number of catalog rows currently visible in the scrolled window.
+    pub fn visible_row_count(&self) -> usize {
+        self.rows
+            .len()
+            .saturating_sub(self.scroll)
+            .min(LOAD_MAX_VISIBLE)
+    }
+
+    /// Scroll the catalog window by `delta` rows, clamped cleanly.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let max_scroll = self.rows.len().saturating_sub(LOAD_MAX_VISIBLE);
+        let next = (self.scroll as isize)
+            .saturating_add(delta)
+            .clamp(0, max_scroll as isize);
+        self.scroll = next as usize;
     }
 
     /// The catalog rows, newest-first as injected by the caller.
@@ -1070,37 +1200,31 @@ mod tests {
     }
 
     #[test]
-    fn death_geometry_is_contiguous_with_the_title_and_cause_lines() {
-        // The title is text line 0, the cause line text line 1; row 0 starts
-        // on line 2 and row 1 on line 3.
-        let (title_x, title_y, title_w, title_h) = fixed_row_rect(SW, 0, SCREEN_WIDTH);
-        let (cause_x, cause_y, cause_w, cause_h) = fixed_row_rect(SW, 1, SCREEN_WIDTH);
-        assert_eq!((cause_x, cause_w, cause_h), (title_x, title_w, title_h));
-        assert_eq!(cause_y, title_y + title_h, "the cause sits under the title");
+    fn death_geometry_is_contiguous_with_the_header_and_cause_strip() {
+        let (cause_x, cause_y, cause_w, cause_h) = death_cause_rect(SW);
+        assert_eq!(cause_h, SCREEN_ROW_HEIGHT);
 
         let (x0, y0, w0, h0) = death_row_rect(SW, SH, 0).unwrap();
-        assert_eq!(x0, title_x);
-        assert_eq!(w0, title_w);
-        assert_eq!(h0, LINE_HEIGHT);
-        assert_eq!(y0, cause_y + cause_h, "row 0 sits under the cause line");
+        assert_eq!(x0, cause_x);
+        assert_eq!(w0, cause_w);
+        assert_eq!(h0, SCREEN_ROW_HEIGHT);
+        assert_eq!(
+            y0,
+            cause_y + cause_h + SCREEN_ROW_GAP,
+            "row 0 sits under the cause strip"
+        );
 
         let (x1, y1, w1, h1) = death_row_rect(SW, SH, 1).unwrap();
         assert_eq!((x1, w1, h1), (x0, w0, h0));
-        assert_eq!(y1, y0 + h0, "row 1 sits directly under row 0");
+        assert_eq!(y1, y0 + h0 + SCREEN_ROW_GAP, "row 1 sits under row 0");
         assert_eq!(death_row_rect(SW, SH, DEATH_ROW_COUNT), None);
         assert_eq!(death_row_rect(SW, SH, 99), None);
 
-        // The panel covers the title, the cause line, plus both rows with
-        // symmetric padding.
         let (px, py, pw, ph) = death_panel_rect(SW, SH);
-        assert_eq!(px, title_x - MENU_PAD);
+        assert_eq!(px, cause_x - MENU_PAD);
         assert_eq!(py, MENU_TOP);
         assert_eq!(pw, SCREEN_WIDTH + 2.0 * MENU_PAD);
-        assert_eq!(
-            ph,
-            2.0 * MENU_PAD + (DEATH_ROW_COUNT + 2) as f32 * LINE_HEIGHT
-        );
-        assert_eq!(title_y - py, MENU_PAD);
+        assert_eq!(cause_y - py, SCREEN_HEADER_HEIGHT + MENU_PAD);
         assert_eq!(py + ph - (y1 + h1), MENU_PAD);
 
         // Narrow/zero surfaces clamp exactly like the other fixed screens.
@@ -1109,7 +1233,7 @@ mod tests {
     }
 
     #[test]
-    fn death_hover_hit_tests_the_rows_half_open_and_misses_the_title() {
+    fn death_hover_hit_tests_the_rows_half_open_and_misses_the_cause() {
         let (x, y, w, h) = death_row_rect(SW, SH, 0).unwrap();
         assert_eq!(
             hovered_death_row((x + w / 2.0, y + h / 2.0), SW, SH),
@@ -1133,24 +1257,18 @@ mod tests {
         assert_eq!(
             hovered_death_row((x1, y1), SW, SH),
             Some(DeathRow::Quit),
-            "the Respawn/Quit boundary belongs to the lower row"
+            "top-left of Quit is inside"
         );
         assert_eq!(
             hovered_death_row((x + w / 2.0, y - 1.0), SW, SH),
             None,
-            "the cause line directly above row 0 is not clickable"
+            "gap above row 0 is not clickable"
         );
-        let (cause_x, cause_y, cause_w, cause_h) = fixed_row_rect(SW, 1, SCREEN_WIDTH);
+        let (cause_x, cause_y, cause_w, cause_h) = death_cause_rect(SW);
         assert_eq!(
             hovered_death_row((cause_x + cause_w / 2.0, cause_y + cause_h / 2.0), SW, SH),
             None,
-            "the cause line is not clickable"
-        );
-        let (_, title_y, _, title_h) = fixed_row_rect(SW, 0, SCREEN_WIDTH);
-        assert_eq!(
-            hovered_death_row((x + w / 2.0, title_y + title_h / 2.0), SW, SH),
-            None,
-            "the title line is not clickable"
+            "the cause strip is not clickable"
         );
         assert_eq!(
             hovered_death_row((0.0, 0.0), SW, SH),
@@ -1197,29 +1315,32 @@ mod tests {
     // --- layout ---
 
     #[test]
-    fn fixed_screens_stack_centered_line_height_rows_deterministically() {
-        for (rect_at, count, width) in [
+    fn fixed_screens_stack_centered_rows_deterministically() {
+        for (rect_at, count, width, top_offset) in [
             (
                 main_menu_row_rect as fn(u32, u32, usize) -> Option<Rect>,
                 MAIN_MENU_ROW_COUNT,
                 SCREEN_WIDTH,
+                MENU_TOP + MENU_PAD,
             ),
             (
                 pause_row_rect as fn(u32, u32, usize) -> Option<Rect>,
                 PAUSE_ROW_COUNT,
                 SCREEN_WIDTH,
+                MENU_TOP + SCREEN_HEADER_HEIGHT + MENU_PAD,
             ),
             (
                 new_game_row_rect as fn(u32, u32, usize) -> Option<Rect>,
                 NEW_GAME_ROW_COUNT,
                 SCREEN_WIDTH,
+                MENU_TOP + SCREEN_HEADER_HEIGHT + MENU_PAD,
             ),
         ] {
             let (x0, y0, w0, h0) = rect_at(SW, SH, 0).unwrap();
             assert_eq!(x0, (SW as f32 - width) / 2.0, "rows are centered");
-            assert_eq!(y0, MENU_TOP + MENU_PAD);
+            assert_eq!(y0, top_offset);
             assert_eq!(w0, width);
-            assert_eq!(h0, LINE_HEIGHT);
+            assert_eq!(h0, SCREEN_ROW_HEIGHT);
             for index in 0..count {
                 assert_eq!(
                     rect_at(SW, SH, index),
@@ -1229,8 +1350,8 @@ mod tests {
                 let (x, y, w, h) = rect_at(SW, SH, index).unwrap();
                 assert_eq!(x, x0, "all rows share the panel x");
                 assert_eq!(w, width);
-                assert_eq!(h, LINE_HEIGHT);
-                assert_eq!(y, y0 + index as f32 * LINE_HEIGHT);
+                assert_eq!(h, SCREEN_ROW_HEIGHT);
+                assert_eq!(y, y0 + index as f32 * (SCREEN_ROW_HEIGHT + SCREEN_ROW_GAP));
             }
             assert_eq!(rect_at(SW, SH, count), None, "past the last row");
         }
@@ -1239,17 +1360,21 @@ mod tests {
     #[test]
     fn load_geometry_stacks_rows_then_back_confirm_cancel() {
         let row_count = 2;
-        // rows exist below the count and not past it
         for index in 0..row_count {
             let (x, y, w, h) = load_row_rect(SW, SH, index, row_count).unwrap();
             assert_eq!(x, (SW as f32 - LOAD_SCREEN_WIDTH) / 2.0);
             assert_eq!(w, LOAD_SCREEN_WIDTH);
-            assert_eq!(h, LINE_HEIGHT);
-            assert_eq!(y, MENU_TOP + MENU_PAD + index as f32 * LINE_HEIGHT);
+            assert_eq!(h, LOAD_ROW_HEIGHT);
+            assert_eq!(
+                y,
+                MENU_TOP
+                    + SCREEN_HEADER_HEIGHT
+                    + MENU_PAD
+                    + index as f32 * (LOAD_ROW_HEIGHT + LOAD_ROW_GAP)
+            );
         }
         assert_eq!(load_row_rect(SW, SH, row_count, row_count), None);
 
-        // back, confirm, cancel follow the rows in order, sharing geometry
         let (bx, by, bw, bh) = load_back_rect(SW, row_count);
         let (cx, cy, cw, ch) = load_confirm_rect(SW, row_count);
         let (x_x, x_y, w_x, h_x) = load_cancel_rect(SW, row_count);
@@ -1258,48 +1383,52 @@ mod tests {
             (
                 (SW as f32 - LOAD_SCREEN_WIDTH) / 2.0,
                 LOAD_SCREEN_WIDTH,
-                LINE_HEIGHT
+                SCREEN_ROW_HEIGHT
             )
         );
-        assert_eq!(by, MENU_TOP + MENU_PAD + row_count as f32 * LINE_HEIGHT);
         assert_eq!((cx, cw, ch), (bx, bw, bh));
-        assert_eq!(cy, by + LINE_HEIGHT);
+        assert_eq!(cy, by + SCREEN_ROW_HEIGHT + SCREEN_ROW_GAP);
         assert_eq!((x_x, w_x, h_x), (bx, bw, bh));
-        assert_eq!(x_y, cy + LINE_HEIGHT);
+        assert_eq!(x_y, cy + SCREEN_ROW_HEIGHT + SCREEN_ROW_GAP);
     }
 
     #[test]
     fn load_geometry_with_an_empty_rows_list_still_lays_out_back_and_actions() {
-        // empty catalog: no rows, back at index 0, confirm/cancel after
         assert_eq!(load_row_rect(SW, SH, 0, 0), None);
         let (_, by, ..) = load_back_rect(SW, 0);
-        assert_eq!(by, MENU_TOP + MENU_PAD);
+        assert_eq!(
+            by,
+            MENU_TOP + SCREEN_HEADER_HEIGHT + MENU_PAD + LOAD_ROW_HEIGHT + SCREEN_ROW_GAP
+        );
         let (_, cy, ..) = load_confirm_rect(SW, 0);
-        assert_eq!(cy, by + LINE_HEIGHT);
+        assert_eq!(cy, by + SCREEN_ROW_HEIGHT + SCREEN_ROW_GAP);
         let (_, xy, ..) = load_cancel_rect(SW, 0);
-        assert_eq!(xy, cy + LINE_HEIGHT);
+        assert_eq!(xy, cy + SCREEN_ROW_HEIGHT + SCREEN_ROW_GAP);
     }
 
     #[test]
     fn panels_cover_every_row_plus_symmetric_padding() {
-        for (panel, rect_at, count, width) in [
+        for (panel, rect_at, count, width, header_h) in [
             (
                 main_menu_panel_rect as fn(u32, u32) -> Rect,
                 main_menu_row_rect as fn(u32, u32, usize) -> Option<Rect>,
                 MAIN_MENU_ROW_COUNT,
                 SCREEN_WIDTH,
+                0.0,
             ),
             (
                 pause_panel_rect as fn(u32, u32) -> Rect,
                 pause_row_rect as fn(u32, u32, usize) -> Option<Rect>,
                 PAUSE_ROW_COUNT,
                 SCREEN_WIDTH,
+                SCREEN_HEADER_HEIGHT,
             ),
             (
                 new_game_panel_rect as fn(u32, u32) -> Rect,
                 new_game_row_rect as fn(u32, u32, usize) -> Option<Rect>,
                 NEW_GAME_ROW_COUNT,
                 SCREEN_WIDTH,
+                SCREEN_HEADER_HEIGHT,
             ),
         ] {
             let (px, py, pw, ph) = panel(SW, SH);
@@ -1315,19 +1444,23 @@ mod tests {
                 );
             }
             let (x0, y0, ..) = rect_at(SW, SH, 0).unwrap();
-            let (_, _, _, h_last) = rect_at(SW, SH, count - 1).unwrap();
+            let (_, y_last, _, h_last) = rect_at(SW, SH, count - 1).unwrap();
             assert_eq!(x0 - px, MENU_PAD);
-            assert_eq!(y0 - py, MENU_PAD);
-            let last_bottom = y0 + (count - 1) as f32 * LINE_HEIGHT + h_last;
-            assert_eq!(py + ph - last_bottom, MENU_PAD);
+            assert_eq!(y0 - py, header_h + MENU_PAD);
+            assert_eq!(py + ph - (y_last + h_last), MENU_PAD);
             assert_eq!(pw, width + 2.0 * MENU_PAD);
         }
 
         // load panel: rows + back + confirm + cancel, symmetric padding
-        for row_count in [0usize, 1, 5] {
+        for row_count in [0usize, 1, 5, 12] {
             let (px, py, pw, ph) = load_panel_rect(SW, row_count);
-            let rects = (0..row_count)
-                .map(|index| load_row_rect(SW, SH, index, row_count).unwrap())
+            assert!(
+                py + ph <= SH as f32,
+                "load panel with {row_count} rows must fit 720p"
+            );
+            let visible = row_count.min(LOAD_MAX_VISIBLE);
+            let rects = (0..visible)
+                .map(|index| load_row_rect(SW, SH, index, visible).unwrap())
                 .chain([
                     load_back_rect(SW, row_count),
                     load_confirm_rect(SW, row_count),
@@ -1343,13 +1476,7 @@ mod tests {
                     "slot {i} inside panel vertically"
                 );
             }
-            let (_, first_y, ..) = if row_count > 0 {
-                load_row_rect(SW, SH, 0, row_count).unwrap()
-            } else {
-                load_back_rect(SW, row_count)
-            };
             let (_, cancel_y, _, cancel_h) = load_cancel_rect(SW, row_count);
-            assert_eq!(first_y - py, MENU_PAD);
             assert_eq!(py + ph - (cancel_y + cancel_h), MENU_PAD);
             assert_eq!(pw, LOAD_SCREEN_WIDTH + 2.0 * MENU_PAD);
         }
@@ -1371,21 +1498,25 @@ mod tests {
     }
 
     #[test]
-    fn play_and_delete_subtargets_are_inside_the_row_adjacent_and_disjoint() {
+    fn play_and_delete_subtargets_are_inside_the_row_separated_and_disjoint() {
         for index in 0..3 {
             let (rx, ry, rw, rh) = load_row_rect(SW, SH, index, 3).unwrap();
             let (px, py, pw, ph) = load_play_rect(SW, index);
             let (dx, dy, dw, dh) = load_delete_rect(SW, index);
-            assert_eq!((py, ph), (ry, rh));
-            assert_eq!((dy, dh), (ry, rh));
-            assert_eq!(px + pw, dx, "Play and Delete are adjacent");
-            assert_eq!(dx + dw, rx + rw, "Delete ends at the row's right edge");
+            assert_eq!((py, ph), (ry + 4.0, rh - 8.0));
+            assert_eq!((dy, dh), (ry + 4.0, rh - 8.0));
+            assert_eq!(px + pw + ACTION_GAP, dx, "Play and Delete have ACTION_GAP");
+            assert_eq!(dx + dw, rx + rw - 8.0, "Delete inset from row right edge");
             assert!(rx <= px && dx + dw <= rx + rw, "targets inside the row");
-            // half-open disjoint: a point on the shared edge lands in Delete
             assert_eq!(
-                hovered_load_target((px + pw, py + 1.0), SW, SH, 3),
+                hovered_load_target((dx, dy + 1.0), SW, SH, 3),
                 Some(LoadTarget::Delete(index)),
-                "the Play/Delete boundary belongs to Delete"
+                "Delete left edge belongs to Delete"
+            );
+            assert_eq!(
+                hovered_load_target((px + pw + 1.0, py + 1.0), SW, SH, 3),
+                Some(LoadTarget::Row(index)),
+                "gap between Play and Delete hits Row"
             );
         }
     }
@@ -1513,12 +1644,17 @@ mod tests {
             None,
             "right edge of the last-at-that-y row is outside"
         );
-        // the bottom edge of row i is the top edge of row i+1 (stacked)
-        let (x1, ..) = main_menu_row_rect(SW, SH, 1).unwrap();
+        // the gap below row 0 is outside every row; top-left of row 1 is inside
+        let (x1, y1, ..) = main_menu_row_rect(SW, SH, 1).unwrap();
         assert_eq!(
             hovered_main_menu_row((x1, y + h), SW, SH),
+            None,
+            "the gap below row 0 hits no row"
+        );
+        assert_eq!(
+            hovered_main_menu_row((x1, y1), SW, SH),
             Some(MAIN_MENU_ROWS[1]),
-            "the bottom edge of row 0 is the top edge of row 1"
+            "top-left of row 1 is inside"
         );
         // and past the last row's bottom edge: nothing
         let last = MAIN_MENU_ROW_COUNT - 1;
@@ -2175,5 +2311,36 @@ mod tests {
             ),
             ScreenKeyAction::None
         );
+    }
+
+    #[test]
+    fn load_screen_scroll_clamps_and_maps_visible_hits_to_absolute_indices() {
+        let mut screen = LoadScreen::new();
+        let rows: Vec<CatalogRow> = (0..12)
+            .map(|i| CatalogRow::loadable(format!("w{i}"), format!("w{i}.mcvx"), Some(i as u64)))
+            .collect();
+        screen.set_rows(rows);
+        assert_eq!(screen.scroll(), 0);
+        assert_eq!(screen.visible_row_count(), LOAD_MAX_VISIBLE);
+
+        screen.scroll_by(3);
+        assert_eq!(screen.scroll(), 3);
+        let (px, py, pw, ph) = load_play_rect(SW, 0);
+        assert_eq!(
+            hovered_load_target_scrolled(
+                (px + pw * 0.5, py + ph * 0.5),
+                SW,
+                SH,
+                screen.scroll(),
+                screen.row_count()
+            ),
+            Some(LoadTarget::Play(3)),
+            "visible slot 0 maps to absolute index 3 when scrolled by 3"
+        );
+
+        screen.scroll_by(100);
+        assert_eq!(screen.scroll(), 12 - LOAD_MAX_VISIBLE);
+        screen.scroll_by(-100);
+        assert_eq!(screen.scroll(), 0);
     }
 }

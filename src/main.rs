@@ -83,6 +83,7 @@ use opencraft::pack::{self, LoadedPack};
 use opencraft::player::bow::BowState;
 #[cfg(test)]
 use opencraft::player::bow::{BowTarget, BowTick};
+#[cfg(test)]
 use opencraft::player::combat::DamageCause;
 #[cfg(test)]
 use opencraft::player::eating::EatingTarget;
@@ -104,6 +105,7 @@ use opencraft::render::mob::{build_mob_batch_into, MobVertex};
 use opencraft::render::texture::{
     compose_block_array_layers, generate_all_texture_layers_rgba, BLOCK_ARRAY_SPEC,
 };
+#[cfg(test)]
 use opencraft::settings::keybind::key_to_string;
 use opencraft::settings::{
     load_with_warnings, Keybinds, Settings, SettingsWarning, DEFAULT_SETTINGS_PATH, VOLUME_MAX,
@@ -140,24 +142,30 @@ use opencraft::ui::item_icon::{
     inventory_icon_vertices_with, palette_icon_vertices_with, IconDrawList,
 };
 use opencraft::ui::logo;
-use opencraft::ui::menu::{self, AdjustDirection, MenuMessage, MenuRow};
+use opencraft::ui::menu::{self, AdjustDirection, MenuMessage, MenuRow, SettingsTarget};
+use opencraft::ui::menu_view::{self, MenuFrame, MAX_MENU_LABELS, MAX_MENU_SMALL_LABELS};
 use opencraft::ui::packs;
 use opencraft::ui::palette::{self, PaletteScreen, MAX_PALETTE_LABELS};
+#[cfg(test)]
 use opencraft::ui::screens::{
     death_cause_line, death_panel_rect, death_row_rect, delete_prompt_line, format_row_line,
-    hovered_death_row, hovered_load_target, hovered_main_menu_row, hovered_new_game_target,
-    hovered_pause_row, load_back_rect, load_cancel_rect, load_confirm_rect, load_delete_rect,
+    hovered_load_target, load_back_rect, load_cancel_rect, load_confirm_rect, load_delete_rect,
     load_panel_rect, load_play_rect, load_row_rect, main_menu_panel_rect, main_menu_row_rect,
     new_game_panel_rect, new_game_row_lines, new_game_row_rect, pause_panel_rect, pause_row_rect,
-    screen_key_action, validate_create, DeathRow, FocusField, LoadScreen, LoadTarget, MainMenuRow,
-    NewGameScreen, NewGameTarget, PauseRow, ScreenKeyAction, DEATH_ROWS, DEATH_TITLE,
-    MAIN_MENU_ROWS, NEW_GAME_ROWS, PAUSE_ROWS,
+    DEATH_ROWS, DEATH_TITLE, MAIN_MENU_ROWS, NEW_GAME_ROWS, PAUSE_ROWS,
+};
+use opencraft::ui::screens::{
+    hovered_death_row, hovered_load_target_scrolled, hovered_main_menu_row,
+    hovered_new_game_target, hovered_pause_row, screen_key_action, validate_create, DeathRow,
+    FocusField, LoadScreen, LoadTarget, MainMenuRow, NewGameScreen, NewGameTarget, PauseRow,
+    ScreenKeyAction,
 };
 use opencraft::ui::selection::SelectionLabel;
+use opencraft::ui::theme::{self, PanelAccent, TextAlign};
 use opencraft::ui::{
     DeathIntent, LifecycleDecision, LifecycleIntent, LifecycleScreen, LifecycleState,
     LoadGameIntent, MainMenuIntent, NewGameIntent, PacksIntent, PauseIntent, Quad, SettingsIntent,
-    StatsOverlay, TextInputAction, UiRenderer, FONT_SIZE, LINE_HEIGHT,
+    StatsOverlay, TextInputAction, UiRenderer, LINE_HEIGHT,
 };
 use opencraft::world::background::{BackgroundLoad, BackgroundScene};
 use opencraft::world::block::BlockId;
@@ -713,6 +721,7 @@ fn drag_origin_after_press(
     }
 }
 
+#[cfg(test)]
 fn on_off(value: bool) -> &'static str {
     if value {
         "On"
@@ -729,9 +738,11 @@ fn on_off(value: bool) -> &'static str {
 /// Called per frame while the menu is open, where `StatsOverlay::update`
 /// skips the expensive re-shape unless the composed string actually
 /// changed.
+#[cfg(test)]
 fn compose_menu_text(settings: &Settings, menu: &menu::SettingsMenu, pack_summary: &str) -> String {
-    let mut lines = Vec::with_capacity(menu::ROW_COUNT + 2);
-    for row in menu::ROWS {
+    let cat_rows = menu.category.rows();
+    let mut lines = Vec::with_capacity(cat_rows.len() + 3);
+    for &row in cat_rows {
         let line = match row {
             MenuRow::Bind(action) => {
                 if menu.awaiting_action() == Some(action) {
@@ -759,6 +770,7 @@ fn compose_menu_text(settings: &Settings, menu: &menu::SettingsMenu, pack_summar
         };
         lines.push(line);
     }
+    lines.push(MenuRow::Close.label().to_string());
     if let Some(action) = menu.awaiting_action() {
         lines.push(format!(
             "press a key for '{}' (Escape cancels)",
@@ -1085,6 +1097,7 @@ fn tick_transient_message(message: &mut Option<MenuMessage>) -> bool {
 /// the session's ambient, never-persisted [`DamageCause`]) on line 1, then
 /// the [`DEATH_ROWS`] labels — matching `death_row_rect`'s `index + 2`
 /// shift exactly.
+#[cfg(test)]
 fn compose_screen_text(
     screen: LifecycleScreen,
     new_game: &NewGameScreen,
@@ -1195,6 +1208,7 @@ fn compose_screen_text(
 /// row count changes). An empty catalog composes the empty string — a
 /// convention pinned by tests and moot in the render path, which skips
 /// both label areas when `row_count == 0`.
+#[cfg(test)]
 fn repeated_lines(label: &str, count: usize) -> String {
     (0..count).map(|_| label).collect::<Vec<_>>().join("\n")
 }
@@ -1203,6 +1217,7 @@ fn repeated_lines(label: &str, count: usize) -> String {
 /// per frame from the surface size so a `Resized` reflows every screen).
 /// The settings screen's panel comes from `menu::panel_rect` in its own
 /// render path; the Settings/Playing arms here are unreachable fallbacks.
+#[cfg(test)]
 fn screen_panel_rect(
     screen: LifecycleScreen,
     load: &LoadScreen,
@@ -1230,6 +1245,7 @@ fn screen_panel_rect(
 /// target. The confirm/cancel targets highlight only while a delete is
 /// pending: their geometry always exists, the pending state decides
 /// liveness (T01 documents this convention).
+#[cfg(test)]
 fn hovered_target_rect(
     screen: LifecycleScreen,
     load: &LoadScreen,
@@ -1379,15 +1395,12 @@ struct Ready {
     /// `logo::TITLE_FONT_SIZE`/`TITLE_LINE_HEIGHT`; change-gated like
     /// `menu_text`.
     title_text: StatsOverlay,
-    /// Load-screen "Play" label column (S05-T02): one "Play" line per
-    /// catalog row, drawn in the same UI pass after `menu_text`, at
-    /// `load_play_rect`'s left/top so buffer line i lands on row i's
-    /// hit-test rect. Same change-gated pattern as `menu_text` — the
-    /// text only re-shapes when the row count changes.
-    load_play_text: StatsOverlay,
-    /// Load-screen "Delete" label column (S05-T02): same as
-    /// `load_play_text`, positioned at `load_delete_rect`'s left/top.
-    load_delete_text: StatsOverlay,
+    /// Subtitle shown below the vista text title ("VOXEL SANDBOX ENGINE").
+    title_subtitle_text: StatsOverlay,
+    /// Pooled standard-size labels for styled menu screens (`MAX_MENU_LABELS`).
+    menu_labels: Vec<StatsOverlay>,
+    /// Pooled small labels for styled menu screens (`MAX_MENU_SMALL_LABELS`).
+    menu_small_labels: Vec<StatsOverlay>,
     /// Hovered-stack tooltip (S05-T02): one change-gated buffer for the
     /// name/count/durability lines, drawn in the same UI pass after the
     /// inventory/chest panel labels. Sized once at startup.
@@ -2893,6 +2906,35 @@ impl GameApp {
     /// it right after (P005).
     /// NOTE (S02-T02): takes `event_loop` because the Close row now
     /// dispatches `SettingsIntent::Back` through the lifecycle state.
+    fn apply_stepped_row_adjust(&mut self, row: MenuRow, direction: AdjustDirection) {
+        match row {
+            MenuRow::MouseSensitivity => {
+                // Clamp BEFORE storing: in-memory Settings are unclamped
+                // (only load clamps), so the T01 helper is mandatory here.
+                self.settings.mouse_sensitivity =
+                    menu::adjust_sensitivity(self.settings.mouse_sensitivity, direction);
+                save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
+            }
+            MenuRow::Fov => {
+                self.settings.fov_degrees = menu::adjust_fov(self.settings.fov_degrees, direction);
+                // Live apply: Camera reads `fov_y_radians` every frame
+                // in view_proj, so updating the pub field updates the
+                // projection with no reconstruction.
+                self.session.camera.fov_y_radians = self.settings.fov_degrees.to_radians();
+                save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
+            }
+            MenuRow::RenderDistance => {
+                self.apply_render_distance_adjust(direction);
+            }
+            MenuRow::Volume => {
+                let next = menu::adjust_volume(i32::from(self.settings.volume), direction);
+                self.settings.volume = next.clamp(VOLUME_MIN, VOLUME_MAX) as u8;
+                save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
+            }
+            _ => {}
+        }
+    }
+
     fn menu_click(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -2903,106 +2945,83 @@ impl GameApp {
         surface_h: u32,
     ) {
         let Some(cursor) = cursor else { return };
-        let Some(row) = menu::hovered_row(cursor, surface_w, surface_h) else {
+        let Some(target) =
+            menu::hovered_settings_target(cursor, surface_w, surface_h, self.menu.category)
+        else {
             return;
         };
-        // One UI click per ACTING row click. The Volume row is excluded here
-        // because its arm below plays its own click at the NEW volume — that
-        // is the row's audible live-apply proof. The stepped rows only act on
-        // the Left/Right adjust buttons, so other buttons stay silent, as do
-        // clicks outside the panel (returned above).
-        let acts = match row {
-            MenuRow::Volume => false,
-            MenuRow::MouseSensitivity | MenuRow::Fov | MenuRow::RenderDistance => {
-                adjust_direction(button).is_some()
-            }
-            _ => true,
-        };
-        if acts {
-            self.audio.play(SoundSlot::UiClick, self.settings.volume);
-        }
-        match row {
-            MenuRow::Bind(action) => self.menu.begin_rebind(action),
-            MenuRow::MouseSensitivity => {
-                if let Some(direction) = adjust_direction(button) {
-                    // Clamp BEFORE storing: in-memory Settings are unclamped
-                    // (only load clamps), so the T01 helper is mandatory here.
-                    self.settings.mouse_sensitivity =
-                        menu::adjust_sensitivity(self.settings.mouse_sensitivity, direction);
-                    save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
-                }
-            }
-            MenuRow::Fov => {
-                if let Some(direction) = adjust_direction(button) {
-                    self.settings.fov_degrees =
-                        menu::adjust_fov(self.settings.fov_degrees, direction);
-                    // Live apply: Camera reads `fov_y_radians` every frame
-                    // in view_proj, so updating the pub field updates the
-                    // projection with no reconstruction.
-                    self.session.camera.fov_y_radians = self.settings.fov_degrees.to_radians();
-                    save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
-                }
-            }
-            MenuRow::RenderDistance => {
-                if let Some(direction) = adjust_direction(button) {
-                    self.apply_render_distance_adjust(direction);
-                }
-            }
-            MenuRow::Fullscreen => {
-                self.settings.fullscreen = !self.settings.fullscreen;
-                // Live apply: borderless fullscreen on, windowed off. The
-                // resulting Resized flows through the existing ctx.resize
-                // + overlay re-shape path; the menu layout derives per
-                // frame from ctx.config.width/height so it reflows
-                // automatically — no cached rects survive a Resized.
-                if self.settings.fullscreen {
-                    window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-                } else {
-                    window.set_fullscreen(None);
-                }
-                save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
-            }
-            MenuRow::Vsync => {
-                self.settings.vsync = !self.settings.vsync;
-                // The live present-mode swap happens in the caller (needs
-                // the RenderContext; see the doc comment above).
-                save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
-            }
-            MenuRow::Volume => {
-                if let Some(direction) = adjust_direction(button) {
-                    // Clamp BEFORE storing: in-memory Settings are unclamped
-                    // (only load clamps), so the menu helper plus the shared
-                    // bounds are mandatory here. Per-play volume reads this
-                    // field, so the next sound already plays at the new level.
-                    let next = menu::adjust_volume(i32::from(self.settings.volume), direction);
-                    self.settings.volume = next.clamp(VOLUME_MIN, VOLUME_MAX) as u8;
-                    save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
-                    // Audible live-apply proof: per-play volume reads the
-                    // setting, so this click already uses the level just
-                    // stored. Exactly one click per Volume adjustment (the
-                    // generic pre-match click skips this row).
+
+        match target {
+            SettingsTarget::Tab(category) => {
+                if button == MouseButton::Left {
+                    self.menu.set_category(category);
                     self.audio.play(SoundSlot::UiClick, self.settings.volume);
                 }
             }
-            MenuRow::Packs => {
-                // Open the ordered-stack editor, preserving the caller that
-                // owns the return path. Presentation upload and persistence
-                // happen on the Packs screen's own actions, not here.
-                self.dispatch_screen_intent(
-                    event_loop,
-                    LifecycleIntent::Settings(SettingsIntent::Packs),
-                );
+            SettingsTarget::StepDown(row) => {
+                if button == MouseButton::Left {
+                    self.apply_stepped_row_adjust(row, AdjustDirection::Down);
+                    self.audio.play(SoundSlot::UiClick, self.settings.volume);
+                }
             }
-            MenuRow::Close => {
-                // Close now dispatches Back through the lifecycle state
-                // (S02-T02): return to the caller screen — MainMenu or
-                // Pause — instead of straight to gameplay. The cursor
-                // stays released across settings entry/return from menu
-                // contexts; gameplay re-grabs on its own click path.
-                self.dispatch_screen_intent(
-                    event_loop,
-                    LifecycleIntent::Settings(SettingsIntent::Back),
-                );
+            SettingsTarget::StepUp(row) => {
+                if button == MouseButton::Left {
+                    self.apply_stepped_row_adjust(row, AdjustDirection::Up);
+                    self.audio.play(SoundSlot::UiClick, self.settings.volume);
+                }
+            }
+            SettingsTarget::Row(row) => {
+                // One UI click per ACTING row click. Volume plays after
+                // updating so the click reflects the new level.
+                let acts = match row {
+                    MenuRow::Volume => false,
+                    MenuRow::MouseSensitivity | MenuRow::Fov | MenuRow::RenderDistance => {
+                        adjust_direction(button).is_some()
+                    }
+                    _ => true,
+                };
+                if acts {
+                    self.audio.play(SoundSlot::UiClick, self.settings.volume);
+                }
+                match row {
+                    MenuRow::Bind(action) => self.menu.begin_rebind(action),
+                    MenuRow::MouseSensitivity | MenuRow::Fov | MenuRow::RenderDistance => {
+                        if let Some(direction) = adjust_direction(button) {
+                            self.apply_stepped_row_adjust(row, direction);
+                        }
+                    }
+                    MenuRow::Volume => {
+                        if let Some(direction) = adjust_direction(button) {
+                            self.apply_stepped_row_adjust(row, direction);
+                            self.audio.play(SoundSlot::UiClick, self.settings.volume);
+                        }
+                    }
+                    MenuRow::Fullscreen => {
+                        self.settings.fullscreen = !self.settings.fullscreen;
+                        if self.settings.fullscreen {
+                            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                        } else {
+                            window.set_fullscreen(None);
+                        }
+                        save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
+                    }
+                    MenuRow::Vsync => {
+                        self.settings.vsync = !self.settings.vsync;
+                        save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
+                    }
+                    MenuRow::Packs => {
+                        self.dispatch_screen_intent(
+                            event_loop,
+                            LifecycleIntent::Settings(SettingsIntent::Packs),
+                        );
+                    }
+                    MenuRow::Close => {
+                        self.dispatch_screen_intent(
+                            event_loop,
+                            LifecycleIntent::Settings(SettingsIntent::Back),
+                        );
+                    }
+                }
             }
         }
     }
@@ -4115,8 +4134,13 @@ impl GameApp {
             }
             LifecycleScreen::LoadGame => {
                 let row_count = self.load.row_count();
-                let Some(target) = hovered_load_target(cursor, surface_w, surface_h, row_count)
-                else {
+                let Some(target) = hovered_load_target_scrolled(
+                    cursor,
+                    surface_w,
+                    surface_h,
+                    self.load.scroll(),
+                    row_count,
+                ) else {
                     return;
                 };
                 match target {
@@ -4283,8 +4307,13 @@ impl ApplicationHandler for GameApp {
             logo::TITLE_FONT_SIZE,
             logo::TITLE_LINE_HEIGHT,
         );
-        let load_play_text = StatsOverlay::new(&mut ui.font_system);
-        let load_delete_text = StatsOverlay::new(&mut ui.font_system);
+        let title_subtitle_text = StatsOverlay::with_metrics(&mut ui.font_system, 14.0, 18.0);
+        let menu_labels = (0..MAX_MENU_LABELS)
+            .map(|_| StatsOverlay::new(&mut ui.font_system))
+            .collect();
+        let menu_small_labels = (0..MAX_MENU_SMALL_LABELS)
+            .map(|_| StatsOverlay::with_metrics(&mut ui.font_system, 14.0, 18.0))
+            .collect();
         // Tooltip and transient selected-name buffers (S05-T02): same
         // change-gated overlay type/metrics as the hotbar count labels, so a
         // hover or selection only re-shapes when its text changes.
@@ -4367,8 +4396,9 @@ impl ApplicationHandler for GameApp {
             creator_text,
             menu_text,
             title_text,
-            load_play_text,
-            load_delete_text,
+            title_subtitle_text,
+            menu_labels,
+            menu_small_labels,
             tooltip_text,
             selected_name_text,
             hotbar_counts,
@@ -4496,6 +4526,10 @@ impl ApplicationHandler for GameApp {
                                             }
                                         }
                                     }
+                                } else if matches!(code, KeyCode::Tab | KeyCode::ArrowRight) {
+                                    self.menu.next_category();
+                                } else if code == KeyCode::ArrowLeft {
+                                    self.menu.prev_category();
                                 }
                                 // Any other key while the menu is open is
                                 // consumed and ignored — the gameplay layer
@@ -4850,18 +4884,6 @@ impl ApplicationHandler for GameApp {
                 if self.capture.is_naming() {
                     return;
                 }
-                // Route-before-gameplay: while a screen is open the wheel is
-                // consumed — the hotbar is gameplay state and no screen has
-                // a scroll action in this slice. Both gameplay panels consume
-                // it for the same reason (S03-T03/T05): no hotbar selection may
-                // change from inside a panel. The Creative palette consumes
-                // the wheel into its own scroll window instead of the hotbar.
-                if self.lifecycle.screen() != LifecycleScreen::Playing
-                    || self.inventory.is_open()
-                    || self.chest.is_open()
-                {
-                    return;
-                }
                 let step: isize = match delta {
                     MouseScrollDelta::LineDelta(_, y) => {
                         if y > 0.0 {
@@ -4882,6 +4904,23 @@ impl ApplicationHandler for GameApp {
                         }
                     }
                 };
+                if self.lifecycle.screen() == LifecycleScreen::LoadGame {
+                    if step != 0 {
+                        self.load.scroll_by(step);
+                    }
+                    return;
+                }
+                // Route-before-gameplay: while a screen is open the wheel is
+                // consumed — the hotbar is gameplay state. Both gameplay panels
+                // consume it for the same reason (S03-T03/T05): no hotbar
+                // selection may change from inside a panel. The Creative
+                // palette consumes the wheel into its own scroll window.
+                if self.lifecycle.screen() != LifecycleScreen::Playing
+                    || self.inventory.is_open()
+                    || self.chest.is_open()
+                {
+                    return;
+                }
                 if step != 0 {
                     if self.palette.is_open() {
                         self.palette.scroll_by(step);
@@ -5106,13 +5145,18 @@ impl ApplicationHandler for GameApp {
                         // menu_click call (which must not overlap the live
                         // gpu/window field borrows): only the Vsync row needs
                         // a post-call surface reconfigure, and that needs gpu.
-                        let clicked = self
-                            .cursor_pos
-                            .and_then(|pos| menu::hovered_row(pos, surface_w, surface_h));
+                        let clicked = self.cursor_pos.and_then(|pos| {
+                            menu::hovered_settings_target(
+                                pos,
+                                surface_w,
+                                surface_h,
+                                self.menu.category,
+                            )
+                        });
                         let window = window.clone();
                         let cursor = self.cursor_pos;
                         self.menu_click(event_loop, &window, button, cursor, surface_w, surface_h);
-                        if clicked == Some(MenuRow::Vsync) {
+                        if clicked == Some(SettingsTarget::Row(MenuRow::Vsync)) {
                             if let Some(gpu) = self.gpu.as_mut() {
                                 // Live apply: Fifo/Immediate present mode +
                                 // surface reconfigure (the resize path's
@@ -6018,21 +6062,21 @@ impl ApplicationHandler for GameApp {
                     self.audio.play(slot, self.settings.volume);
                 }
 
-                // Translucent dark panel behind the stats text: the visible
-                // proof that pixel-space quads render in the UI pass. Width is
-                // estimated from the stats string (monospace advance ~0.6 em);
-                // the panel only has to be generous, not exact. Built each
-                // frame from pure CPU vertex math (cheap).
-                let panel_w = OVERLAY_TEXT_LEFT * 2.0
-                    + self.last_overlay_text.chars().count().max(1) as f32 * FONT_SIZE * 0.6
-                    + 4.0;
-                let mut quads = vec![Quad {
-                    x: OVERLAY_TEXT_LEFT - 6.0,
-                    y: OVERLAY_TEXT_TOP - 4.0,
-                    w: panel_w,
-                    h: LINE_HEIGHT + 8.0,
-                    color: [0.0, 0.0, 0.0, 0.4],
-                }];
+                // Styled Modern Voxel pill behind the stats readout.
+                let panel_w = (gpu.stats.measured_width() + 20.0)
+                    .max(80.0)
+                    .min(gpu.ctx.config.width as f32);
+                let mut quads = Vec::new();
+                theme::push_hud_pill(
+                    &mut quads,
+                    (
+                        OVERLAY_TEXT_LEFT - 8.0,
+                        OVERLAY_TEXT_TOP - 4.0,
+                        panel_w,
+                        LINE_HEIGHT + 8.0,
+                    ),
+                    PanelAccent::Emerald,
+                );
 
                 // Read-only creator overlay (M014/S02-T06): gated twice —
                 // `CREATOR_TOOLS` keeps release builds from shaping anything
@@ -6060,13 +6104,16 @@ impl ApplicationHandler for GameApp {
                     );
                     let line_count = self.creator_overlay_text.lines().count().max(1);
                     let y = OVERLAY_TEXT_TOP + LINE_HEIGHT + 8.0;
-                    quads.push(Quad {
-                        x: OVERLAY_TEXT_LEFT - 6.0,
-                        y,
-                        w: (gpu.creator_text.measured_width() + 16.0).min(surface_w),
-                        h: (line_count as f32 * CREATOR_LINE_HEIGHT + 8.0).min(surface_h - y),
-                        color: [0.0, 0.0, 0.0, 0.4],
-                    });
+                    theme::push_hud_pill(
+                        &mut quads,
+                        (
+                            OVERLAY_TEXT_LEFT - 8.0,
+                            y,
+                            (gpu.creator_text.measured_width() + 20.0).min(surface_w),
+                            (line_count as f32 * CREATOR_LINE_HEIGHT + 8.0).min(surface_h - y),
+                        ),
+                        PanelAccent::Amber,
+                    );
                 }
 
                 // Vista branding (M004/S04), gated to the main-menu cluster:
@@ -6104,8 +6151,9 @@ impl ApplicationHandler for GameApp {
                     .set_logo_frame(&gpu.ctx.device, logo_rect, brand_w, brand_h);
 
                 // Default title: a large engine-styled "OpenCraft" line,
-                // centered manually (cosmic-text 0.10 has no alignment API).
-                let mut title_text_area = None;
+                // centered manually with voxel rule & subtitle below.
+                let mut title_pos = None;
+                let mut title_subtitle_pos = None;
                 if vista && logo_rect.is_none() {
                     gpu.title_text.update(
                         &mut gpu.ui.font_system,
@@ -6115,158 +6163,119 @@ impl ApplicationHandler for GameApp {
                     );
                     let measured_w = gpu.title_text.measured_width();
                     let left = logo::centered_title_left(brand_w as f32, measured_w);
-                    title_text_area = Some(gpu.title_text.text_area(left, logo::TITLE_STRIP_TOP));
+                    title_pos = Some((left, logo::TITLE_STRIP_TOP));
+                    theme::push_voxel_title_decorations(
+                        &mut quads,
+                        brand_w as f32 * 0.5,
+                        logo::TITLE_STRIP_TOP + logo::TITLE_LINE_HEIGHT - 2.0,
+                    );
+                    gpu.title_subtitle_text.update(
+                        &mut gpu.ui.font_system,
+                        brand_w as f32,
+                        brand_h as f32,
+                        "VOXEL SANDBOX ENGINE",
+                    );
+                    let sub_left = logo::centered_title_left(
+                        brand_w as f32,
+                        gpu.title_subtitle_text.measured_width(),
+                    );
+                    title_subtitle_pos = Some((
+                        sub_left,
+                        logo::TITLE_STRIP_TOP + logo::TITLE_LINE_HEIGHT + 2.0,
+                    ));
                 }
 
-                // While any non-Playing screen is open (S02-T02): draw its
-                // dark panel plus a translucent highlight over the hovered
-                // target, and shape the screen text. The settings screen keeps
-                // its existing path (menu geometry + `compose_menu_text`);
-                // every other lifecycle screen composes through the pure
-                // `compose_screen_text` over T01 geometry. All geometry
-                // derives per frame from the current surface size, so a
-                // fullscreen Resized reflows every screen automatically with
-                // no cached rects; the text only re-shapes when the composed
-                // string changed (StatsOverlay guards that).
+                // While any non-Playing screen is open: build its Modern Voxel
+                // frame (scrim, beveled panel, tabs/buttons/sliders/keycaps)
+                // and shape its pooled standard & small labels.
                 let mut menu_text_area = None;
-                let mut load_play_text_area = None;
-                let mut load_delete_text_area = None;
+                let mut main_menu_labels = Vec::new();
+                let mut small_menu_labels = Vec::new();
                 let active_screen = self.lifecycle.screen();
                 if active_screen != LifecycleScreen::Playing {
                     let (surface_w, surface_h) = (gpu.ctx.config.width, gpu.ctx.config.height);
-                    let settings_open = self.menu.is_open();
-                    // The Packs screen owns a row model rather than the
-                    // fixed settings geometry: rows reflow with the stack,
-                    // so the panel, highlight, and text all derive from
-                    // `packs_rows` for this frame.
-                    let pack_rows = matches!(active_screen, LifecycleScreen::Packs(_)).then(|| {
-                        packs::packs_rows(&self.available_packs, &self.settings.pack_stack)
-                    });
-                    let (panel_x, panel_y, panel_w, panel_h) = if let Some(rows) = &pack_rows {
-                        packs::pack_panel_rect(surface_w, rows.len())
-                    } else if settings_open {
-                        menu::panel_rect(surface_w, surface_h)
-                    } else {
-                        screen_panel_rect(active_screen, &self.load, surface_w, surface_h)
-                    };
-                    quads.push(Quad {
-                        x: panel_x,
-                        y: panel_y,
-                        w: panel_w,
-                        h: panel_h,
-                        color: [0.0, 0.0, 0.0, 0.7],
-                    });
-                    let hovered = if let Some(rows) = &pack_rows {
-                        self.cursor_pos
-                            .and_then(|cursor| {
-                                packs::hovered_pack_target(cursor, surface_w, surface_h, rows)
-                            })
-                            .and_then(|target| match target {
-                                packs::PackTarget::Row(index) => {
-                                    packs::pack_row_rect(surface_w, index, rows.len())
-                                }
-                                packs::PackTarget::Up(index) => {
-                                    Some(packs::pack_up_rect(surface_w, index))
-                                }
-                                packs::PackTarget::Down(index) => {
-                                    Some(packs::pack_down_rect(surface_w, index))
-                                }
-                                packs::PackTarget::Back => {
-                                    Some(packs::pack_back_rect(surface_w, rows.len()))
-                                }
-                            })
-                    } else if settings_open {
-                        self.cursor_pos
-                            .and_then(|cursor| menu::hovered_row(cursor, surface_w, surface_h))
-                            .and_then(|hover| {
-                                let index = menu::ROWS
-                                    .iter()
-                                    .position(|&r| r == hover)
-                                    .expect("hovered row is one of ROWS");
-                                menu::row_rect(surface_w, surface_h, index)
-                            })
-                    } else {
-                        hovered_target_rect(
-                            active_screen,
-                            &self.load,
-                            self.cursor_pos,
+                    let frame: MenuFrame = match active_screen {
+                        LifecycleScreen::MainMenu => menu_view::build_main_menu_view(
                             surface_w,
                             surface_h,
-                        )
-                    };
-                    if let Some((hx, hy, hw, hh)) = hovered {
-                        quads.push(Quad {
-                            x: hx,
-                            y: hy,
-                            w: hw,
-                            h: hh,
-                            color: [0.35, 0.55, 0.9, 0.3],
-                        });
-                    }
-                    let text = if let Some(rows) = &pack_rows {
-                        packs::compose_pack_lines(
-                            rows,
-                            self.packs_message.as_ref().map(|m| m.text.as_str()),
-                        )
-                    } else if settings_open {
-                        compose_menu_text(
+                            self.cursor_pos,
+                            self.main_menu_message.as_ref().map(|m| m.text.as_str()),
+                        ),
+                        LifecycleScreen::Pause => menu_view::build_pause_view(
+                            surface_w,
+                            surface_h,
+                            self.cursor_pos,
+                            self.pause_message.as_ref().map(|m| m.text.as_str()),
+                        ),
+                        LifecycleScreen::Death => menu_view::build_death_view(
+                            surface_w,
+                            surface_h,
+                            self.cursor_pos,
+                            self.session.last_damage_cause(),
+                        ),
+                        LifecycleScreen::NewGame => menu_view::build_new_game_view(
+                            surface_w,
+                            surface_h,
+                            self.cursor_pos,
+                            &self.new_game,
+                        ),
+                        LifecycleScreen::LoadGame => menu_view::build_load_game_view(
+                            surface_w,
+                            surface_h,
+                            self.cursor_pos,
+                            &self.load,
+                            self.load_message.as_ref().map(|m| m.text.as_str()),
+                        ),
+                        LifecycleScreen::Settings(_) => menu_view::build_settings_view(
+                            surface_w,
+                            surface_h,
+                            self.cursor_pos,
                             &self.settings,
                             &self.menu,
                             &packs::summary_label(&self.settings.pack_stack),
-                        )
-                    } else {
-                        compose_screen_text(
-                            active_screen,
-                            &self.new_game,
-                            &self.load,
-                            self.load_message.as_ref(),
-                            self.main_menu_message.as_ref(),
-                            self.pause_message.as_ref(),
-                            self.session.last_damage_cause(),
-                        )
+                        ),
+                        LifecycleScreen::Packs(_) => {
+                            let pack_rows =
+                                packs::packs_rows(&self.available_packs, &self.settings.pack_stack);
+                            menu_view::build_packs_view(
+                                surface_w,
+                                surface_h,
+                                self.cursor_pos,
+                                &pack_rows,
+                                self.packs_message.as_ref().map(|m| m.text.as_str()),
+                            )
+                        }
+                        LifecycleScreen::Playing => MenuFrame::default(),
                     };
-                    gpu.menu_text.update(
-                        &mut gpu.ui.font_system,
-                        surface_w as f32,
-                        surface_h as f32,
-                        &text,
-                    );
-                    menu_text_area = Some(
-                        gpu.menu_text
-                            .text_area(panel_x + menu::MENU_PAD, panel_y + menu::MENU_PAD),
-                    );
-
-                    // S05-T02: the load screen's per-row "Play"/"Delete"
-                    // label columns render as two positioned buffers at
-                    // their hit-test rects — row 0's `load_play_rect`/
-                    // `load_delete_rect` supplies the left/top, and
-                    // glyphon's LINE_HEIGHT equals the `row_y` step, so
-                    // buffer line i lands on row i's rect top. Skipped
-                    // entirely when the catalog is empty ("(no saved
-                    // worlds)" stays a single line) and on every other
-                    // screen; the buffers only re-shape when the row
-                    // count changes (the StatsOverlay change gate —
-                    // `format_row_line` stays byte-identical, no
-                    // in-string padding per MEM056).
-                    if active_screen == LifecycleScreen::LoadGame && self.load.row_count() > 0 {
-                        let row_count = self.load.row_count();
-                        let (play_x, play_y, _, _) = load_play_rect(surface_w, 0);
-                        let (delete_x, _, _, _) = load_delete_rect(surface_w, 0);
-                        gpu.load_play_text.update(
+                    quads.extend(frame.quads);
+                    for label in frame.labels {
+                        if label.small {
+                            small_menu_labels.push(label);
+                        } else {
+                            main_menu_labels.push(label);
+                        }
+                    }
+                    debug_assert!(main_menu_labels.len() <= MAX_MENU_LABELS);
+                    debug_assert!(small_menu_labels.len() <= MAX_MENU_SMALL_LABELS);
+                    for (buffer, label) in gpu.menu_labels.iter_mut().zip(main_menu_labels.iter()) {
+                        buffer.update(
                             &mut gpu.ui.font_system,
                             surface_w as f32,
                             surface_h as f32,
-                            &repeated_lines("Play", row_count),
+                            &label.text,
                         );
-                        gpu.load_delete_text.update(
+                    }
+                    for (buffer, label) in gpu
+                        .menu_small_labels
+                        .iter_mut()
+                        .zip(small_menu_labels.iter())
+                    {
+                        buffer.update(
                             &mut gpu.ui.font_system,
                             surface_w as f32,
                             surface_h as f32,
-                            &repeated_lines("Delete", row_count),
+                            &label.text,
                         );
-                        load_play_text_area = Some(gpu.load_play_text.text_area(play_x, play_y));
-                        load_delete_text_area =
-                            Some(gpu.load_delete_text.text_area(delete_x, play_y));
                     }
                 }
                 // Selected-item name (S05-T02): visible only while Playing,
@@ -6318,17 +6327,17 @@ impl ApplicationHandler for GameApp {
                         } else {
                             gameplay_notice_rect(surface_w, surface_h, measured)
                         };
-                        quads.push(Quad {
-                            x,
-                            y,
-                            w,
-                            h,
-                            color: [0.0, 0.0, 0.0, 0.7],
-                        });
+                        theme::push_hud_pill(&mut quads, (x, y, w, h), PanelAccent::Amber);
                         menu_text_area = Some(gpu.menu_text.text_area(x + 8.0, y + 4.0));
                     }
                 }
+                let hotbar_rects = hotbar_slot_rects(gpu.ctx.config.width, gpu.ctx.config.height);
                 if playing {
+                    // Voxel hotbar backing bar & active slot highlight.
+                    quads.extend(theme::hotbar_backing_quads(
+                        &hotbar_rects,
+                        self.session.player.selected_slot(),
+                    ));
                     // Vitals HUD (S04-T06): pure hearts/hunger/air quads drawn
                     // above the hotbar only on Playing frames — including while
                     // the inventory or chest panel is open, since both panels
@@ -6347,6 +6356,7 @@ impl ApplicationHandler for GameApp {
                         gpu.ctx.config.width,
                         gpu.ctx.config.height,
                     ) {
+                        quads.push(theme::progress_bar_frame_quad(&bar));
                         quads.extend(bar);
                     }
                 }
@@ -6363,7 +6373,11 @@ impl ApplicationHandler for GameApp {
                 let inventory_layout = if inventory_mode.is_open() {
                     let layout =
                         layout(gpu.ctx.config.width, gpu.ctx.config.height, inventory_mode);
+                    let (behind, over) =
+                        theme::inventory_chrome_quads(inventory_mode, &layout, self.cursor_pos);
+                    quads.extend(behind);
                     quads.extend(screen_quads(inventory_mode, &layout));
+                    quads.extend(over);
                     Some(layout)
                 } else {
                     None
@@ -6376,7 +6390,10 @@ impl ApplicationHandler for GameApp {
                 // renders as empty slots.
                 let chest_layout_value = if self.chest.is_open() {
                     let layout = chest_layout(gpu.ctx.config.width, gpu.ctx.config.height);
+                    let (behind, over) = theme::chest_chrome_quads(&layout, self.cursor_pos);
+                    quads.extend(behind);
                     quads.extend(chest_screen_quads(&self.chest, &layout));
+                    quads.extend(over);
                     Some(layout)
                 } else {
                     None
@@ -6386,11 +6403,14 @@ impl ApplicationHandler for GameApp {
                 // digest stays byte-identical.
                 let palette_layout_value = if self.palette.is_open() {
                     let layout = palette::layout(gpu.ctx.config.width, gpu.ctx.config.height);
+                    let (behind, over) = theme::palette_chrome_quads(&layout, self.cursor_pos);
+                    quads.extend(behind);
                     quads.extend(palette::screen_quads(
                         &self.palette,
                         &layout,
                         self.cursor_pos,
                     ));
+                    quads.extend(over);
                     Some(layout)
                 } else {
                     None
@@ -6491,13 +6511,11 @@ impl ApplicationHandler for GameApp {
                         let (x, y, w, h) = selected_name_rect(surface_w, surface_h);
                         let left = x + ((w - measured).max(0.0)) * 0.5;
                         let top = y + ((h - HOTBAR_COUNT_LINE_HEIGHT).max(0.0)) * 0.5;
-                        quads.push(Quad {
-                            x,
-                            y,
-                            w,
-                            h,
-                            color: [0.0, 0.0, 0.0, 0.7],
-                        });
+                        theme::push_selected_name_pill(
+                            &mut quads,
+                            (x, y, w, h),
+                            self.selection_label.alpha(),
+                        );
                         selected_name_text_area = Some((left, top, self.selection_label.alpha()));
                     }
                 }
@@ -6580,7 +6598,6 @@ impl ApplicationHandler for GameApp {
                 // HUD never flashes. First pass updates the buffers while the
                 // mutable borrow is confined to `hotbar_counts`; the text
                 // areas are assembled afterwards from immutable borrows.
-                let hotbar_rects = hotbar_slot_rects(gpu.ctx.config.width, gpu.ctx.config.height);
                 for (slot, counts) in gpu.hotbar_counts.iter_mut().enumerate() {
                     counts.update(
                         &mut gpu.ui.font_system,
@@ -6686,19 +6703,57 @@ impl ApplicationHandler for GameApp {
                 }
                 // The vista title draws before (under) the screen text, so a
                 // panel containing the title still wins visually.
-                if let Some(title_text_area) = title_text_area {
-                    areas.push(title_text_area);
+                if let Some((left, top)) = title_pos {
+                    areas.push(gpu.title_text.text_area_with_color(
+                        left + 2.0,
+                        top + 2.0,
+                        theme::TEXT_SHADOW,
+                    ));
+                    areas.push(
+                        gpu.title_text
+                            .text_area_with_color(left, top, theme::TEXT_PRIMARY),
+                    );
+                }
+                if let Some((left, top)) = title_subtitle_pos {
+                    areas.push(gpu.title_subtitle_text.text_area_with_color(
+                        left,
+                        top,
+                        theme::TEXT_ACCENT,
+                    ));
                 }
                 if let Some(menu_text_area) = menu_text_area {
                     areas.push(menu_text_area);
                 }
-                // S05-T02 label columns ride the same UI pass, after the
-                // screen text area (no pipeline change).
-                if let Some(load_play_text_area) = load_play_text_area {
-                    areas.push(load_play_text_area);
+                // Styled menu labels (standard & small pools).
+                for (buffer, label) in gpu.menu_labels.iter().zip(main_menu_labels.iter()) {
+                    let left = match label.align {
+                        TextAlign::Left => label.anchor_x,
+                        TextAlign::Center => label.anchor_x - buffer.measured_width() * 0.5,
+                        TextAlign::Right => label.anchor_x - buffer.measured_width(),
+                    };
+                    if label.shadow {
+                        areas.push(buffer.text_area_with_color(
+                            left + 1.0,
+                            label.top + 1.0,
+                            theme::TEXT_SHADOW,
+                        ));
+                    }
+                    areas.push(buffer.text_area_with_color(left, label.top, label.color));
                 }
-                if let Some(load_delete_text_area) = load_delete_text_area {
-                    areas.push(load_delete_text_area);
+                for (buffer, label) in gpu.menu_small_labels.iter().zip(small_menu_labels.iter()) {
+                    let left = match label.align {
+                        TextAlign::Left => label.anchor_x,
+                        TextAlign::Center => label.anchor_x - buffer.measured_width() * 0.5,
+                        TextAlign::Right => label.anchor_x - buffer.measured_width(),
+                    };
+                    if label.shadow {
+                        areas.push(buffer.text_area_with_color(
+                            left + 1.0,
+                            label.top + 1.0,
+                            theme::TEXT_SHADOW,
+                        ));
+                    }
+                    areas.push(buffer.text_area_with_color(left, label.top, label.color));
                 }
                 // Hotbar count labels ride the same UI pass, after the
                 // screen text areas. Empty slots push nothing, so the
@@ -7724,25 +7779,53 @@ mod tests {
         let settings = Settings::default();
         let mut menu = menu::SettingsMenu::new();
         menu.open();
-        let text = compose_menu_text(&settings, &menu, "Default");
-        assert!(text.contains("Move Forward: KeyW"));
-        assert!(text.contains("Move Backward: KeyS"));
-        assert!(text.contains("Move Left: KeyA"));
-        assert!(text.contains("Move Right: KeyD"));
-        assert!(text.contains("Jump / Up: Space"));
-        assert!(text.contains("Crouch / Down: ShiftLeft"));
-        assert!(text.contains("Sprint: ControlLeft"));
-        assert!(text.contains("Mouse Sensitivity: 0.0022"));
-        assert!(text.contains("Field of View: 75"));
-        assert!(text.contains("Render Distance: 16"));
-        assert!(text.contains("Fullscreen: Off"));
-        assert!(text.contains("VSync: Off"));
-        assert!(text.contains("Volume: 100%"));
-        assert!(text.contains("Packs: Default"));
-        assert!(text.contains("Close Menu"));
-        assert_eq!(text.lines().count(), menu::ROW_COUNT);
+
+        menu.set_category(menu::SettingsCategory::Graphics);
+        let gfx_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(gfx_text.contains("Field of View: 75"));
+        assert!(gfx_text.contains("Render Distance: 16"));
+        assert!(gfx_text.contains("Fullscreen: Off"));
+        assert!(gfx_text.contains("VSync: Off"));
+        assert!(gfx_text.contains("Close Menu"));
+        assert_eq!(
+            gfx_text.lines().count(),
+            menu::SettingsCategory::Graphics.rows().len() + 1
+        );
+
+        menu.set_category(menu::SettingsCategory::Controls);
+        let ctrl_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(ctrl_text.contains("Move Forward: KeyW"));
+        assert!(ctrl_text.contains("Move Backward: KeyS"));
+        assert!(ctrl_text.contains("Move Left: KeyA"));
+        assert!(ctrl_text.contains("Move Right: KeyD"));
+        assert!(ctrl_text.contains("Jump / Up: Space"));
+        assert!(ctrl_text.contains("Crouch / Down: ShiftLeft"));
+        assert!(ctrl_text.contains("Sprint: ControlLeft"));
+        assert!(ctrl_text.contains("Mouse Sensitivity: 0.0022"));
+        assert!(ctrl_text.contains("Close Menu"));
+        assert_eq!(
+            ctrl_text.lines().count(),
+            menu::SettingsCategory::Controls.rows().len() + 1
+        );
+
+        menu.set_category(menu::SettingsCategory::Audio);
+        let audio_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(audio_text.contains("Volume: 100%"));
+        assert_eq!(
+            audio_text.lines().count(),
+            menu::SettingsCategory::Audio.rows().len() + 1
+        );
+
+        menu.set_category(menu::SettingsCategory::Packs);
+        let packs_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(packs_text.contains("Packs: Default"));
+        assert_eq!(
+            packs_text.lines().count(),
+            menu::SettingsCategory::Packs.rows().len() + 1
+        );
+
         assert!(
-            !text.contains("press a key for"),
+            !ctrl_text.contains("press a key for"),
             "no capture hint while just open"
         );
     }
@@ -7759,15 +7842,22 @@ mod tests {
             pack_stack: Vec::new(),
             volume: 100,
         };
-        let menu = menu::SettingsMenu::new();
-        let text = compose_menu_text(&settings, &menu, "Default");
-        assert!(text.contains("Jump / Up: ArrowUp"));
-        assert!(text.contains("Mouse Sensitivity: 0.0050"));
-        assert!(text.contains("Field of View: 90"));
-        assert!(text.contains("Render Distance: 24"));
-        assert!(text.contains("Fullscreen: On"));
-        assert!(text.contains("VSync: On"));
-        assert!(text.contains("Packs: Default"));
+        let mut menu = menu::SettingsMenu::new();
+        menu.set_category(menu::SettingsCategory::Graphics);
+        let gfx_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(gfx_text.contains("Field of View: 90"));
+        assert!(gfx_text.contains("Render Distance: 24"));
+        assert!(gfx_text.contains("Fullscreen: On"));
+        assert!(gfx_text.contains("VSync: On"));
+
+        menu.set_category(menu::SettingsCategory::Controls);
+        let ctrl_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(ctrl_text.contains("Jump / Up: ArrowUp"));
+        assert!(ctrl_text.contains("Mouse Sensitivity: 0.0050"));
+
+        menu.set_category(menu::SettingsCategory::Packs);
+        let packs_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(packs_text.contains("Packs: Default"));
     }
 
     #[test]
@@ -7777,7 +7867,8 @@ mod tests {
                 volume,
                 ..Settings::default()
             };
-            let menu = menu::SettingsMenu::new();
+            let mut menu = menu::SettingsMenu::new();
+            menu.set_category(menu::SettingsCategory::Audio);
             let text = compose_menu_text(&settings, &menu, "Default");
             assert!(
                 text.contains(&format!("Volume: {volume}%")),
@@ -7791,6 +7882,7 @@ mod tests {
         let settings = Settings::default();
         let mut menu = menu::SettingsMenu::new();
         menu.open();
+        menu.set_category(menu::SettingsCategory::Controls);
         menu.begin_rebind(menu::BindAction::JumpOrUp);
         let text = compose_menu_text(&settings, &menu, "Default");
         assert!(text.contains("Jump / Up: <press a key>"));
@@ -13974,7 +14066,8 @@ stack = 64
 
     #[test]
     fn menu_text_shows_the_packs_summary() {
-        let menu = menu::SettingsMenu::new();
+        let mut menu = menu::SettingsMenu::new();
+        menu.set_category(menu::SettingsCategory::Packs);
         let settings = Settings::default();
         let text = compose_menu_text(
             &settings,
@@ -13982,7 +14075,10 @@ stack = 64
             &packs::summary_label(&settings.pack_stack),
         );
         assert!(text.contains("Packs: Default"));
-        assert_eq!(text.lines().count(), menu::ROW_COUNT);
+        assert_eq!(
+            text.lines().count(),
+            menu::SettingsCategory::Packs.rows().len() + 1
+        );
 
         let settings = Settings {
             pack_stack: vec!["alpha".to_string(), "beta".to_string()],
