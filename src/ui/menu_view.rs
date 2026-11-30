@@ -8,8 +8,9 @@
 use crate::player::combat::DamageCause;
 use crate::settings::keybind::key_to_string;
 use crate::settings::{
-    AntiAliasing, BloomQuality, GraphicsPreset, Resolution, Settings, TextureFiltering,
-    TonemapMode, UpscalingMode, VignetteQuality, WeatherDetail, WindowMode,
+    AntiAliasing, BloomQuality, GraphicsPreset, Resolution, Settings, ShadowQuality,
+    TextureFiltering, TonemapMode, UpscalingMode, VignetteQuality, VolumetricQuality,
+    WaterReflections, WeatherDetail, WindowMode,
 };
 use crate::ui::menu::{
     self, GraphicsSubTab, MenuRow, Rect, SettingsCategory, SettingsMenu, SettingsTarget,
@@ -794,6 +795,7 @@ fn format_stepped_value(row: MenuRow, settings: &Settings) -> String {
         MenuRow::RenderScale => format!("{}%", settings.render_scale_pct),
         MenuRow::Sharpness => format!("{}%", settings.sharpness_pct),
         MenuRow::Gamma => format!("{:.2}", settings.gamma),
+        MenuRow::ShadowDistance => format!("{} blk", settings.shadow_distance),
         _ => String::new(),
     }
 }
@@ -870,6 +872,25 @@ fn format_cycle_value(row: MenuRow, settings: &Settings) -> String {
             VignetteQuality::Low => "Low".to_string(),
             VignetteQuality::Medium => "Medium".to_string(),
         },
+        MenuRow::Shadows => match settings.shadows {
+            ShadowQuality::Off => "Off".to_string(),
+            ShadowQuality::Low => "Low".to_string(),
+            ShadowQuality::Medium => "Medium".to_string(),
+            ShadowQuality::High => "High".to_string(),
+            ShadowQuality::Ultra => "Ultra".to_string(),
+        },
+        MenuRow::VolumetricSunlight => match settings.volumetric_sunlight {
+            VolumetricQuality::Off => "Off".to_string(),
+            VolumetricQuality::Low => "Low".to_string(),
+            VolumetricQuality::Medium => "Medium".to_string(),
+            VolumetricQuality::High => "High".to_string(),
+        },
+        MenuRow::WaterReflections => match settings.water_reflections {
+            WaterReflections::Off => "Off".to_string(),
+            WaterReflections::Sky => "Sky".to_string(),
+            WaterReflections::Ssr => "SSR".to_string(),
+            WaterReflections::SsrHigh => "SSR High".to_string(),
+        },
         _ => String::new(),
     }
 }
@@ -881,6 +902,9 @@ fn toggle_value(row: MenuRow, settings: &Settings) -> bool {
         MenuRow::SmoothLighting => settings.smooth_lighting,
         MenuRow::Fog => settings.fog_enabled,
         MenuRow::Hdr => settings.hdr,
+        MenuRow::DynamicSunlight => settings.dynamic_sunlight,
+        MenuRow::SoftShadows => settings.soft_shadows,
+        MenuRow::ContactShadows => settings.contact_shadows,
         _ => false,
     }
 }
@@ -889,6 +913,17 @@ fn dependent_row_hint(row: MenuRow, settings: &Settings) -> Option<&'static str>
     match row {
         MenuRow::Upscaling if settings.render_scale_pct >= 100 => Some("(at <100%)"),
         MenuRow::Tonemap | MenuRow::Bloom if !settings.hdr => Some("(HDR Off)"),
+        MenuRow::ShadowDistance if settings.shadows == ShadowQuality::Off => Some("(Off)"),
+        MenuRow::SoftShadows | MenuRow::VolumetricSunlight
+            if settings.shadows == ShadowQuality::Off =>
+        {
+            Some("(Shadows Off)")
+        }
+        MenuRow::ContactShadows
+            if settings.shadows == ShadowQuality::Off && !settings.dynamic_sunlight =>
+        {
+            Some("(Lighting Off)")
+        }
         _ => None,
     }
 }
@@ -898,6 +933,12 @@ fn is_row_muted(row: MenuRow, settings: &Settings) -> bool {
         MenuRow::Resolution => settings.window_mode == WindowMode::Borderless,
         MenuRow::Upscaling => settings.render_scale_pct >= 100,
         MenuRow::Tonemap | MenuRow::Bloom => !settings.hdr,
+        MenuRow::ShadowDistance | MenuRow::SoftShadows | MenuRow::VolumetricSunlight => {
+            settings.shadows == ShadowQuality::Off
+        }
+        MenuRow::ContactShadows => {
+            settings.shadows == ShadowQuality::Off && !settings.dynamic_sunlight
+        }
         _ => false,
     }
 }
@@ -1072,21 +1113,34 @@ pub fn build_settings_view(
             true,
         );
         if let Some(hint) = dependent_row_hint(row, settings) {
-            let down_left = menu::step_down_rect(rect).0;
-            // Monocraft 18px glyphs advance 12px/char; keep a clean margin before `<`.
-            let hint_x = (rect.0 + 12.0 + (label_text.chars().count() as f32) * 12.0 + 8.0)
-                .min(down_left - 96.0)
-                .max(rect.0 + 12.0);
-            push_label(
-                &mut frame.labels,
-                hint,
-                hint_x,
-                centered_y(rect, true),
-                TextAlign::Left,
-                TEXT_MUTED,
-                true,
-                false,
-            );
+            if menu::is_toggle_row(row) {
+                push_label(
+                    &mut frame.labels,
+                    hint,
+                    rect.0 + rect.2 - 68.0,
+                    centered_y(rect, true),
+                    TextAlign::Right,
+                    TEXT_MUTED,
+                    true,
+                    false,
+                );
+            } else {
+                let down_left = menu::step_down_rect(rect).0;
+                // Monocraft 18px glyphs advance 12px/char; keep clear of both label and `<`.
+                let label_end = rect.0 + 12.0 + (label_text.chars().count() as f32) * 12.0 + 8.0;
+                let hint_w = (hint.chars().count() as f32) * 9.0 + 4.0;
+                let hint_x = label_end.min(down_left - hint_w).max(label_end);
+                push_label(
+                    &mut frame.labels,
+                    hint,
+                    hint_x,
+                    centered_y(rect, true),
+                    TextAlign::Left,
+                    TEXT_MUTED,
+                    true,
+                    false,
+                );
+            }
         }
 
         if menu::is_stepped_row(row) {
@@ -1947,5 +2001,74 @@ mod tests {
             .labels
             .iter()
             .any(|l| l.text == "Restart required"));
+    }
+
+    #[test]
+    fn shaders_sub_tab_renders_values_and_non_overlapping_hints() {
+        use crate::settings::{ShadowQuality, VolumetricQuality, WaterReflections};
+        use crate::ui::menu::GraphicsSubTab;
+
+        let mut menu = SettingsMenu::new();
+        menu.open();
+        menu.set_category(SettingsCategory::Graphics);
+        menu.set_graphics_sub_tab(GraphicsSubTab::Shaders);
+
+        let default_settings = Settings::default();
+        let default_frame =
+            build_settings_view(SW, SH, None, &default_settings, &menu, "Default");
+        assert_frame_within_bounds(&default_frame, "shaders_default");
+        assert!(default_frame.labels.iter().any(|l| l.text == "128 blk"));
+        assert!(default_frame.labels.iter().any(|l| l.text == "(Off)"));
+        assert!(default_frame
+            .labels
+            .iter()
+            .any(|l| l.text == "(Shadows Off)"));
+        assert!(default_frame
+            .labels
+            .iter()
+            .any(|l| l.text == "(Lighting Off)"));
+
+        // Verify hints on Shadow Distance & Godrays do not overlap their row labels.
+        let dist_label = default_frame
+            .labels
+            .iter()
+            .find(|l| l.text == "Shadow Distance")
+            .unwrap();
+        let dist_hint = default_frame
+            .labels
+            .iter()
+            .find(|l| l.text == "(Off)")
+            .unwrap();
+        assert!(
+            dist_hint.anchor_x >= dist_label.anchor_x + 15.0 * 12.0,
+            "Shadow Distance hint overlaps label"
+        );
+
+        let active_settings = Settings {
+            dynamic_sunlight: true,
+            shadows: ShadowQuality::Ultra,
+            shadow_distance: 192,
+            soft_shadows: true,
+            contact_shadows: true,
+            volumetric_sunlight: VolumetricQuality::High,
+            water_reflections: WaterReflections::SsrHigh,
+            ..Settings::default()
+        };
+        let active_frame =
+            build_settings_view(SW, SH, None, &active_settings, &menu, "Default");
+        assert_frame_within_bounds(&active_frame, "shaders_active");
+        assert!(active_frame.labels.iter().any(|l| l.text == "Ultra"));
+        assert!(active_frame.labels.iter().any(|l| l.text == "192 blk"));
+        assert!(active_frame.labels.iter().any(|l| l.text == "High"));
+        assert!(active_frame.labels.iter().any(|l| l.text == "SSR High"));
+        assert!(!active_frame.labels.iter().any(|l| l.text == "(Off)"));
+        assert!(!active_frame
+            .labels
+            .iter()
+            .any(|l| l.text == "(Shadows Off)"));
+        assert!(!active_frame
+            .labels
+            .iter()
+            .any(|l| l.text == "(Lighting Off)"));
     }
 }

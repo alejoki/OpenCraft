@@ -17,11 +17,13 @@ use super::LINE_HEIGHT;
 use crate::settings::keybind::key_to_string;
 use crate::settings::{
     AntiAliasing, BloomQuality, GraphicsPreset, Keybinds, Resolution, Settings, SettingsWarning,
-    TextureFiltering, TonemapMode, UpscalingMode, VignetteQuality, WeatherDetail, WindowMode,
-    DEFAULT_GAMMA, FOV_MAX, FOV_MIN, FRAME_LIMIT_PRESETS, GAMMA_MAX, GAMMA_MIN, GAMMA_STEP,
-    RENDER_DISTANCE_MAX, RENDER_DISTANCE_MIN, RENDER_SCALE_MAX, RENDER_SCALE_MIN,
-    RENDER_SCALE_STEP, SENSITIVITY_MAX, SENSITIVITY_MIN, SHARPNESS_MAX, SHARPNESS_MIN,
-    SHARPNESS_STEP, VOLUME_MAX, VOLUME_MIN, VOLUME_STEP,
+    ShadowQuality, TextureFiltering, TonemapMode, UpscalingMode, VignetteQuality,
+    VolumetricQuality, WaterReflections, WeatherDetail, WindowMode, DEFAULT_GAMMA,
+    DEFAULT_SHADOW_DISTANCE, FOV_MAX, FOV_MIN, FRAME_LIMIT_PRESETS, GAMMA_MAX, GAMMA_MIN,
+    GAMMA_STEP, RENDER_DISTANCE_MAX, RENDER_DISTANCE_MIN, RENDER_SCALE_MAX, RENDER_SCALE_MIN,
+    RENDER_SCALE_STEP, SENSITIVITY_MAX, SENSITIVITY_MIN, SHADOW_DISTANCE_MAX, SHADOW_DISTANCE_MIN,
+    SHADOW_DISTANCE_STEP, SHARPNESS_MAX, SHARPNESS_MIN, SHARPNESS_STEP, VOLUME_MAX, VOLUME_MIN,
+    VOLUME_STEP,
 };
 
 /// Panel width in px for the categorized settings menu.
@@ -165,6 +167,13 @@ pub enum MenuRow {
     Sharpness,
     Gamma,
     Vignette,
+    DynamicSunlight,
+    Shadows,
+    ShadowDistance,
+    SoftShadows,
+    ContactShadows,
+    VolumetricSunlight,
+    WaterReflections,
 }
 
 /// All legacy flat-menu rows top-to-bottom, in menu order.
@@ -226,6 +235,13 @@ impl MenuRow {
             MenuRow::Sharpness => "Sharpening (RCAS)",
             MenuRow::Gamma => "Brightness / Gamma",
             MenuRow::Vignette => "Vignette",
+            MenuRow::DynamicSunlight => "Dynamic Sunlight",
+            MenuRow::Shadows => "Shadows",
+            MenuRow::ShadowDistance => "Shadow Distance",
+            MenuRow::SoftShadows => "Soft Shadows",
+            MenuRow::ContactShadows => "Contact Shadows",
+            MenuRow::VolumetricSunlight => "Godrays",
+            MenuRow::WaterReflections => "Water Reflections",
         }
     }
 }
@@ -240,6 +256,7 @@ pub fn row(index: usize) -> Option<MenuRow> {
 pub enum GraphicsSubTab {
     Display,
     Quality,
+    Shaders,
     PostFx,
 }
 
@@ -263,6 +280,16 @@ const QUALITY_ROWS: [MenuRow; 7] = [
     MenuRow::WeatherDetail,
 ];
 
+const SHADERS_ROWS: [MenuRow; 7] = [
+    MenuRow::DynamicSunlight,
+    MenuRow::Shadows,
+    MenuRow::ShadowDistance,
+    MenuRow::SoftShadows,
+    MenuRow::ContactShadows,
+    MenuRow::VolumetricSunlight,
+    MenuRow::WaterReflections,
+];
+
 const POST_FX_ROWS: [MenuRow; 6] = [
     MenuRow::Hdr,
     MenuRow::Tonemap,
@@ -274,9 +301,10 @@ const POST_FX_ROWS: [MenuRow; 6] = [
 
 impl GraphicsSubTab {
     /// All Graphics sub-tabs in strip order (left-to-right).
-    pub const ALL: [GraphicsSubTab; 3] = [
+    pub const ALL: [GraphicsSubTab; 4] = [
         GraphicsSubTab::Display,
         GraphicsSubTab::Quality,
+        GraphicsSubTab::Shaders,
         GraphicsSubTab::PostFx,
     ];
 
@@ -285,6 +313,7 @@ impl GraphicsSubTab {
         match self {
             GraphicsSubTab::Display => "Display",
             GraphicsSubTab::Quality => "Quality",
+            GraphicsSubTab::Shaders => "Shaders",
             GraphicsSubTab::PostFx => "Post-FX",
         }
     }
@@ -294,6 +323,7 @@ impl GraphicsSubTab {
         match self {
             GraphicsSubTab::Display => &DISPLAY_ROWS,
             GraphicsSubTab::Quality => &QUALITY_ROWS,
+            GraphicsSubTab::Shaders => &SHADERS_ROWS,
             GraphicsSubTab::PostFx => &POST_FX_ROWS,
         }
     }
@@ -302,7 +332,8 @@ impl GraphicsSubTab {
     pub const fn next(self) -> Self {
         match self {
             GraphicsSubTab::Display => GraphicsSubTab::Quality,
-            GraphicsSubTab::Quality => GraphicsSubTab::PostFx,
+            GraphicsSubTab::Quality => GraphicsSubTab::Shaders,
+            GraphicsSubTab::Shaders => GraphicsSubTab::PostFx,
             GraphicsSubTab::PostFx => GraphicsSubTab::Display,
         }
     }
@@ -312,7 +343,8 @@ impl GraphicsSubTab {
         match self {
             GraphicsSubTab::Display => GraphicsSubTab::PostFx,
             GraphicsSubTab::Quality => GraphicsSubTab::Display,
-            GraphicsSubTab::PostFx => GraphicsSubTab::Quality,
+            GraphicsSubTab::Shaders => GraphicsSubTab::Quality,
+            GraphicsSubTab::PostFx => GraphicsSubTab::Shaders,
         }
     }
 }
@@ -452,6 +484,7 @@ pub const fn is_stepped_row(row: MenuRow) -> bool {
             | MenuRow::RenderScale
             | MenuRow::Sharpness
             | MenuRow::Gamma
+            | MenuRow::ShadowDistance
     )
 }
 
@@ -471,6 +504,9 @@ pub const fn is_cycle_row(row: MenuRow) -> bool {
             | MenuRow::Tonemap
             | MenuRow::Bloom
             | MenuRow::Vignette
+            | MenuRow::Shadows
+            | MenuRow::VolumetricSunlight
+            | MenuRow::WaterReflections
     )
 }
 
@@ -483,6 +519,9 @@ pub const fn is_toggle_row(row: MenuRow) -> bool {
             | MenuRow::SmoothLighting
             | MenuRow::Fog
             | MenuRow::Hdr
+            | MenuRow::DynamicSunlight
+            | MenuRow::SoftShadows
+            | MenuRow::ContactShadows
     )
 }
 
@@ -510,6 +549,10 @@ pub fn stepped_fraction(row: MenuRow, settings: &Settings) -> f32 {
                 / f64::from(SHARPNESS_MAX - SHARPNESS_MIN)
         }
         MenuRow::Gamma => (f64::from(settings.gamma) - GAMMA_MIN) / (GAMMA_MAX - GAMMA_MIN),
+        MenuRow::ShadowDistance => {
+            f64::from(i32::from(settings.shadow_distance) - SHADOW_DISTANCE_MIN)
+                / f64::from(SHADOW_DISTANCE_MAX - SHADOW_DISTANCE_MIN)
+        }
         _ => 0.0,
     };
     if frac.is_finite() {
@@ -1034,6 +1077,11 @@ pub fn clamp_gamma(value: f32) -> f32 {
     }
 }
 
+/// Clamp a shadow distance in blocks to [`SHADOW_DISTANCE_MIN`, `SHADOW_DISTANCE_MAX`].
+pub fn clamp_shadow_distance(value: i32) -> u16 {
+    value.clamp(SHADOW_DISTANCE_MIN, SHADOW_DISTANCE_MAX) as u16
+}
+
 /// One-step adjustment direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdjustDirection {
@@ -1262,6 +1310,58 @@ pub fn cycle_vignette(current: VignetteQuality, direction: AdjustDirection) -> V
         VignetteQuality::Off,
         VignetteQuality::Low,
         VignetteQuality::Medium,
+    ];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Step the shadow distance in blocks by [`SHADOW_DISTANCE_STEP`], clamped to
+/// [`SHADOW_DISTANCE_MIN`, `SHADOW_DISTANCE_MAX`].
+pub fn adjust_shadow_distance(current: u16, direction: AdjustDirection) -> u16 {
+    let base = i32::from(current).clamp(SHADOW_DISTANCE_MIN, SHADOW_DISTANCE_MAX);
+    let delta = match direction {
+        AdjustDirection::Up => SHADOW_DISTANCE_STEP,
+        AdjustDirection::Down => -SHADOW_DISTANCE_STEP,
+    };
+    let _ = DEFAULT_SHADOW_DISTANCE;
+    clamp_shadow_distance(base + delta)
+}
+
+/// Cycle the shadow quality tier (`Off <-> Low <-> Medium <-> High <-> Ultra`).
+pub fn cycle_shadows(current: ShadowQuality, direction: AdjustDirection) -> ShadowQuality {
+    const MODES: [ShadowQuality; 5] = [
+        ShadowQuality::Off,
+        ShadowQuality::Low,
+        ShadowQuality::Medium,
+        ShadowQuality::High,
+        ShadowQuality::Ultra,
+    ];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Cycle the volumetric sunlight quality tier (`Off <-> Low <-> Medium <-> High`).
+pub fn cycle_volumetric_sunlight(
+    current: VolumetricQuality,
+    direction: AdjustDirection,
+) -> VolumetricQuality {
+    const MODES: [VolumetricQuality; 4] = [
+        VolumetricQuality::Off,
+        VolumetricQuality::Low,
+        VolumetricQuality::Medium,
+        VolumetricQuality::High,
+    ];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Cycle the water reflection mode (`Off <-> Sky <-> Ssr <-> SsrHigh`).
+pub fn cycle_water_reflections(
+    current: WaterReflections,
+    direction: AdjustDirection,
+) -> WaterReflections {
+    const MODES: [WaterReflections; 4] = [
+        WaterReflections::Off,
+        WaterReflections::Sky,
+        WaterReflections::Ssr,
+        WaterReflections::SsrHigh,
     ];
     cycle_in_slice(&MODES, current, direction)
 }
@@ -2053,22 +2153,27 @@ mod tests {
             [
                 GraphicsSubTab::Display,
                 GraphicsSubTab::Quality,
+                GraphicsSubTab::Shaders,
                 GraphicsSubTab::PostFx
             ]
         );
         assert_eq!(GraphicsSubTab::Display.label(), "Display");
         assert_eq!(GraphicsSubTab::Quality.label(), "Quality");
+        assert_eq!(GraphicsSubTab::Shaders.label(), "Shaders");
         assert_eq!(GraphicsSubTab::PostFx.label(), "Post-FX");
 
         assert_eq!(GraphicsSubTab::Display.next(), GraphicsSubTab::Quality);
-        assert_eq!(GraphicsSubTab::Quality.next(), GraphicsSubTab::PostFx);
+        assert_eq!(GraphicsSubTab::Quality.next(), GraphicsSubTab::Shaders);
+        assert_eq!(GraphicsSubTab::Shaders.next(), GraphicsSubTab::PostFx);
         assert_eq!(GraphicsSubTab::PostFx.next(), GraphicsSubTab::Display);
         assert_eq!(GraphicsSubTab::Display.prev(), GraphicsSubTab::PostFx);
         assert_eq!(GraphicsSubTab::Quality.prev(), GraphicsSubTab::Display);
-        assert_eq!(GraphicsSubTab::PostFx.prev(), GraphicsSubTab::Quality);
+        assert_eq!(GraphicsSubTab::Shaders.prev(), GraphicsSubTab::Quality);
+        assert_eq!(GraphicsSubTab::PostFx.prev(), GraphicsSubTab::Shaders);
 
         assert_eq!(GraphicsSubTab::Display.rows().len(), 7);
         assert_eq!(GraphicsSubTab::Quality.rows().len(), 7);
+        assert_eq!(GraphicsSubTab::Shaders.rows().len(), 7);
         assert_eq!(GraphicsSubTab::PostFx.rows().len(), 6);
 
         let mut menu = SettingsMenu::new();
@@ -2095,6 +2200,7 @@ mod tests {
             MenuRow::RenderScale,
             MenuRow::Sharpness,
             MenuRow::Gamma,
+            MenuRow::ShadowDistance,
         ];
         let cycled = [
             MenuRow::WindowMode,
@@ -2108,6 +2214,9 @@ mod tests {
             MenuRow::Tonemap,
             MenuRow::Bloom,
             MenuRow::Vignette,
+            MenuRow::Shadows,
+            MenuRow::VolumetricSunlight,
+            MenuRow::WaterReflections,
         ];
         let toggled = [
             MenuRow::Fullscreen,
@@ -2115,6 +2224,9 @@ mod tests {
             MenuRow::SmoothLighting,
             MenuRow::Fog,
             MenuRow::Hdr,
+            MenuRow::DynamicSunlight,
+            MenuRow::SoftShadows,
+            MenuRow::ContactShadows,
         ];
 
         for row in stepped {
@@ -2486,6 +2598,55 @@ mod tests {
         assert_eq!(
             cycle_resolution(Resolution::Native, &[], AdjustDirection::Up),
             Resolution::Native
+        );
+    }
+
+    #[test]
+    fn shaders_sub_tab_adjust_and_cycle_helpers() {
+        assert_eq!(clamp_shadow_distance(10), SHADOW_DISTANCE_MIN as u16);
+        assert_eq!(clamp_shadow_distance(999), SHADOW_DISTANCE_MAX as u16);
+        assert_eq!(
+            adjust_shadow_distance(128, AdjustDirection::Up),
+            128 + SHADOW_DISTANCE_STEP as u16
+        );
+        assert_eq!(
+            adjust_shadow_distance(64, AdjustDirection::Down),
+            SHADOW_DISTANCE_MIN as u16
+        );
+        assert_eq!(
+            adjust_shadow_distance(256, AdjustDirection::Up),
+            SHADOW_DISTANCE_MAX as u16
+        );
+
+        assert_eq!(
+            cycle_shadows(ShadowQuality::Off, AdjustDirection::Up),
+            ShadowQuality::Low
+        );
+        assert_eq!(
+            cycle_shadows(ShadowQuality::Ultra, AdjustDirection::Up),
+            ShadowQuality::Off
+        );
+        assert_eq!(
+            cycle_shadows(ShadowQuality::Off, AdjustDirection::Down),
+            ShadowQuality::Ultra
+        );
+
+        assert_eq!(
+            cycle_volumetric_sunlight(VolumetricQuality::Off, AdjustDirection::Up),
+            VolumetricQuality::Low
+        );
+        assert_eq!(
+            cycle_volumetric_sunlight(VolumetricQuality::High, AdjustDirection::Up),
+            VolumetricQuality::Off
+        );
+
+        assert_eq!(
+            cycle_water_reflections(WaterReflections::Off, AdjustDirection::Up),
+            WaterReflections::Sky
+        );
+        assert_eq!(
+            cycle_water_reflections(WaterReflections::SsrHigh, AdjustDirection::Up),
+            WaterReflections::Off
         );
     }
 }
