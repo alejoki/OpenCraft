@@ -25,7 +25,7 @@ pub const FOV_MAX: f64 = 120.0;
 /// `WorldManager`'s own clamp so settings and streaming agree exactly.
 pub const RENDER_DISTANCE_MIN: i32 = 4;
 /// Inclusive upper bound for `video.render_distance` in chunks.
-pub const RENDER_DISTANCE_MAX: i32 = 36;
+pub const RENDER_DISTANCE_MAX: i32 = 64;
 /// The default render distance in chunks: the fresh-world value.
 pub const DEFAULT_RENDER_DISTANCE: i32 = 16;
 /// Inclusive lower bound for `audio.volume` in percent: values below this

@@ -538,7 +538,10 @@ impl WorldManager {
     }
 
     pub fn with_seed_and_edits(render_distance: i32, seed: u32, chunk_edits: ChunkEditMap) -> Self {
-        let rd = render_distance.clamp(4, 36);
+        let rd = render_distance.clamp(
+            crate::settings::RENDER_DISTANCE_MIN,
+            crate::settings::RENDER_DISTANCE_MAX,
+        );
         let (gen_tx, gen_rx) = unbounded();
         let (mesh_tx, mesh_rx) = unbounded();
         let (light_tx, light_rx) = unbounded();
@@ -738,7 +741,10 @@ impl WorldManager {
     }
 
     pub fn set_render_distance(&mut self, rd: i32) {
-        let clamped = rd.clamp(4, 36);
+        let clamped = rd.clamp(
+            crate::settings::RENDER_DISTANCE_MIN,
+            crate::settings::RENDER_DISTANCE_MAX,
+        );
         if clamped != self.render_distance {
             self.render_distance = clamped;
             self.spiral_offsets = build_spiral_offsets(clamped);
@@ -4638,5 +4644,20 @@ mod tests {
             let legacy = generate_chunk_seeded(pos, VILLAGE_MANAGER_SEED, Season::Winter);
             assert_chunks_identical(&via_ctx, &legacy, "catalog-less context");
         }
+    }
+
+    #[test]
+    fn render_distance_clamps_to_4_through_64() {
+        assert_eq!(WorldManager::new(0).render_distance(), 4);
+        assert_eq!(WorldManager::new(64).render_distance(), 64);
+        assert_eq!(WorldManager::new(900).render_distance(), 64);
+
+        let mut mgr = WorldManager::new(16);
+        mgr.set_render_distance(64);
+        assert_eq!(mgr.render_distance(), 64);
+        mgr.set_render_distance(900);
+        assert_eq!(mgr.render_distance(), 64);
+        mgr.set_render_distance(1);
+        assert_eq!(mgr.render_distance(), 4);
     }
 }

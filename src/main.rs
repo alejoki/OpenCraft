@@ -14013,13 +14013,14 @@ stack = 64
 
         // Boundary: at the max the click clamps and both worlds stay
         // pinned to the same clamped value (negative-path guard).
-        app.settings.render_distance = 36;
-        app.session.world.set_render_distance(36);
-        app.background.world.set_render_distance(36);
+        let max_rd = opencraft::settings::RENDER_DISTANCE_MAX;
+        app.settings.render_distance = max_rd;
+        app.session.world.set_render_distance(max_rd);
+        app.background.world.set_render_distance(max_rd);
         app.apply_render_distance_adjust(AdjustDirection::Up);
-        assert_eq!(app.settings.render_distance, 36);
-        assert_eq!(app.session.world.render_distance(), 36);
-        assert_eq!(app.background.world.render_distance(), 36);
+        assert_eq!(app.settings.render_distance, max_rd);
+        assert_eq!(app.session.world.render_distance(), max_rd);
+        assert_eq!(app.background.world.render_distance(), max_rd);
     }
 
     // --- ordered pack stack wiring (M010/S02-T07) ---

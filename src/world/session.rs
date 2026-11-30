@@ -3081,15 +3081,21 @@ mod tests {
     #[test]
     fn session_from_save_clamps_render_distance_through_the_world_manager() {
         let mut data = make_save(5u32);
-        data.player.render_distance = 0; // below the 4..36 floor
+        data.player.render_distance = 0; // below the 4..64 floor
         let session =
             WorldSession::session_from_save(data.clone(), PathBuf::from("/tmp/keep.mcvx"));
         assert_eq!(session.world.render_distance(), 4);
 
         let mut data = make_save(5u32);
-        data.player.render_distance = 900; // above the 4..36 ceiling
+        data.player.render_distance = 64; // at the 4..64 ceiling
+        let session =
+            WorldSession::session_from_save(data, PathBuf::from("/tmp/keep.mcvx"));
+        assert_eq!(session.world.render_distance(), 64);
+
+        let mut data = make_save(5u32);
+        data.player.render_distance = 900; // above the 4..64 ceiling
         let session = WorldSession::session_from_save(data, PathBuf::from("/tmp/keep.mcvx"));
-        assert_eq!(session.world.render_distance(), 36);
+        assert_eq!(session.world.render_distance(), 64);
     }
 
     #[test]

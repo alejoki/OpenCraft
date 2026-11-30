@@ -23,6 +23,7 @@ use crate::player::inventory::{
     Material, ToolKind, ToolTier, CHEST_SLOTS, HOTBAR_SLOTS, INVENTORY_SLOTS, MAX_GRID_SLOTS,
 };
 use crate::player::survival::{GameMode, SurvivalState};
+use crate::settings::{RENDER_DISTANCE_MAX, RENDER_DISTANCE_MIN};
 use crate::world::block::BlockId;
 use crate::world::chunk::{ChunkPos, CHUNK_VOLUME};
 use crate::world::daycycle::{DAY_TICKS, DEFAULT_TIME_OF_DAY};
@@ -78,6 +79,8 @@ const V10_RESERVED_SECTION_IDS: std::ops::RangeInclusive<u32> = 10..=15;
 const MAX_SAVED_CROPS: usize = 1_000_000;
 /// Upper bound on persisted non-empty chunk records (same as v9).
 const MAX_SAVED_CHUNKS: usize = 1_000_000;
+const SAVE_RENDER_DISTANCE_MIN: u16 = RENDER_DISTANCE_MIN as u16;
+const SAVE_RENDER_DISTANCE_MAX: u16 = RENDER_DISTANCE_MAX as u16;
 /// Version the frozen test-only legacy encoder emits.
 #[cfg(test)]
 const LEGACY_WRITE_VERSION: u32 = 7;
@@ -1168,7 +1171,13 @@ fn write_legacy_world(out: &mut Vec<u8>, data: &WorldSaveData) -> Result<(), Per
     // flight the mode forbids.
     out.push(u8::from(data.player.fly_mode && data.mode.allows_fly()));
     out.push(data.player.selected_slot.min(8));
-    out.extend_from_slice(&data.player.render_distance.clamp(4, 36).to_le_bytes());
+    out.extend_from_slice(
+        &data
+            .player
+            .render_distance
+            .clamp(SAVE_RENDER_DISTANCE_MIN, SAVE_RENDER_DISTANCE_MAX)
+            .to_le_bytes(),
+    );
 
     // v2 hotbar header: 9 slots of `block_id: u8` + `count: u16` LE.
     // `block_id == 0` (Air) is the empty-slot sentinel and carries count 0.
@@ -1949,7 +1958,13 @@ fn write_world_with_version(
     out.extend_from_slice(&data.player.pitch.to_le_bytes());
     out.push(u8::from(data.player.fly_mode && data.mode.allows_fly()));
     out.push(data.player.selected_slot.min(8));
-    out.extend_from_slice(&data.player.render_distance.clamp(4, 36).to_le_bytes());
+    out.extend_from_slice(
+        &data
+            .player
+            .render_distance
+            .clamp(SAVE_RENDER_DISTANCE_MIN, SAVE_RENDER_DISTANCE_MAX)
+            .to_le_bytes(),
+    );
 
     // v8 content table: count, then each `u16 len + UTF-8 name` in Rust
     // `String` order (UTF-8 byte order), duplicate-free by construction.
@@ -2227,7 +2242,9 @@ fn decode_legacy(bytes: &[u8]) -> Result<WorldSaveData, PersistenceError> {
     let selected_slot = read_u8(&mut cur)?;
     let render_distance = read_u16(&mut cur)?;
 
-    if selected_slot >= 9 || !(4..=36).contains(&render_distance) {
+    if selected_slot >= 9
+        || !(SAVE_RENDER_DISTANCE_MIN..=SAVE_RENDER_DISTANCE_MAX).contains(&render_distance)
+    {
         return Err(PersistenceError::InvalidPlayerState);
     }
 
@@ -2756,7 +2773,9 @@ fn decode_v8(bytes: &[u8], base: &ContentRegistry) -> Result<LoadedWorld, Persis
     let selected_slot = read_u8(&mut cur)?;
     let render_distance = read_u16(&mut cur)?;
 
-    if selected_slot >= 9 || !(4..=36).contains(&render_distance) {
+    if selected_slot >= 9
+        || !(SAVE_RENDER_DISTANCE_MIN..=SAVE_RENDER_DISTANCE_MAX).contains(&render_distance)
+    {
         return Err(PersistenceError::InvalidPlayerState);
     }
 
@@ -3184,7 +3203,13 @@ fn build_v10_sections(
     world.extend_from_slice(&data.player.pitch.to_le_bytes());
     world.push(u8::from(data.player.fly_mode && data.mode.allows_fly()));
     world.push(data.player.selected_slot.min(8));
-    world.extend_from_slice(&data.player.render_distance.clamp(4, 36).to_le_bytes());
+    world.extend_from_slice(
+        &data
+            .player
+            .render_distance
+            .clamp(SAVE_RENDER_DISTANCE_MIN, SAVE_RENDER_DISTANCE_MAX)
+            .to_le_bytes(),
+    );
     world.extend_from_slice(&data.time_of_day.clamp(0, DAY_TICKS).to_le_bytes());
     world.extend_from_slice(&data.day_index.to_le_bytes());
     world.extend_from_slice(
@@ -3741,7 +3766,9 @@ fn decode_v10(image: SaveImage, base: &ContentRegistry) -> Result<LoadedWorld, P
     let health = read_u16(&mut cur)?;
     let hunger = read_u16(&mut cur)?;
     let air = read_u16(&mut cur)?;
-    if selected_slot >= 9 || !(4..=36).contains(&render_distance) {
+    if selected_slot >= 9
+        || !(SAVE_RENDER_DISTANCE_MIN..=SAVE_RENDER_DISTANCE_MAX).contains(&render_distance)
+    {
         return Err(PersistenceError::InvalidPlayerState);
     }
     let mode = game_mode_from_tag(mode_raw).ok_or(PersistenceError::InvalidGameMode(mode_raw))?;
@@ -4496,6 +4523,36 @@ mod tests {
             loaded.chunk_edits[&ChunkPos::new(-2, 0, 3)][&(linear_index(12, 10, 4) as u16)],
             BlockId::Brick
         );
+    }
+
+    #[test]
+    fn test_save_and_load_roundtrip_render_distance_64() {
+        let mut player = sample_player();
+        player.render_distance = 64;
+        let data = sample_data(player);
+
+        let mut bytes = Vec::new();
+        save_world_to_bytes(&mut bytes, &data).expect("save at render_distance=64 should succeed");
+        let loaded = load_world_from_bytes(&bytes).expect("load at render_distance=64 should succeed");
+        assert_eq!(loaded.player.render_distance, 64);
+
+        let mut clamped_player = sample_player();
+        clamped_player.render_distance = 900;
+        let mut clamped_bytes = Vec::new();
+        save_world_to_bytes(&mut clamped_bytes, &sample_data(clamped_player))
+            .expect("save clamps out-of-range render_distance");
+        let clamped_loaded = load_world_from_bytes(&clamped_bytes).expect("clamped save loads");
+        assert_eq!(clamped_loaded.player.render_distance, 64);
+
+        let registry = ContentRegistry::builtin().clone();
+        let mut over_max = v10_sections(&data, &registry);
+        let wp = v10_section_mut(&mut over_max, V10_SECTION_WORLD_PLAYER);
+        assert_eq!(&wp[26..28], &64u16.to_le_bytes());
+        wp[26..28].copy_from_slice(&65u16.to_le_bytes());
+        assert!(matches!(
+            load_v10_bytes(v10_archive_from_sections(&over_max), &registry),
+            Err(PersistenceError::InvalidPlayerState)
+        ));
     }
 
     #[test]
