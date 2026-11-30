@@ -3,9 +3,11 @@ use glam::{IVec3, Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::buffer::{ChunkRenderStore, QUAD_VERTICES};
+use crate::config::{pack_world_flags, GraphicsConfig, ReconfigScope, TextureFiltering};
 use crate::context::{RenderContext, DEPTH_FORMAT};
 use crate::mesh::quad::PackedQuad;
-use crate::model::{create_model_pipeline, ModelVertex};
+use crate::model::{create_model_pipeline_for, ModelVertex};
+use crate::post::{PostProcessor, SceneTargets};
 use crate::sky::{self, SkyGeometry, SkyUniform};
 use crate::texture::TextureArraySpec;
 use crate::weather::{self, Precipitation};
@@ -103,6 +105,30 @@ pub fn effective_fog(
             1.0
         };
         (fog_color, fog_start * factor, fog_end * factor)
+    }
+}
+
+/// Effective world-pass fog as `(color, start, end)` respecting `fog_enabled`.
+///
+/// Submersion (`underwater == true`) always takes precedence and preserves the
+/// fixed [`UNDERWATER_FOG_COLOR`] / [`UNDERWATER_FOG_START`] / [`UNDERWATER_FOG_END`]
+/// shift even if air fog is toggled off. When above water and `fog_enabled` is
+/// `false`, `fog_start` is pushed beyond `1e8` so all world shaders evaluate
+/// zero fog while keeping uniform layout unchanged.
+pub fn effective_fog_with_toggle(
+    underwater: bool,
+    fog_enabled: bool,
+    fog_color: [f32; 4],
+    fog_start: f32,
+    fog_end: f32,
+    fog_range_factor: f32,
+) -> ([f32; 4], f32, f32) {
+    if underwater {
+        effective_fog(true, fog_color, fog_start, fog_end, fog_range_factor)
+    } else if !fog_enabled {
+        (fog_color, 1.0e9, 2.0e9)
+    } else {
+        effective_fog(false, fog_color, fog_start, fog_end, fog_range_factor)
     }
 }
 
@@ -375,7 +401,9 @@ fn vs_main(
         ao_val = ao11;
         light_val = l11;
     }
-    let ao_factor = 0.45 + (f32(ao_val) / 3.0) * 0.55;
+    let world_flags = u32(max(camera.fog_start_end.w, 0.0) + 0.5);
+    let smooth_lighting = (world_flags & 1u) != 0u;
+    let ao_factor = select(1.0, 0.45 + (f32(ao_val) / 3.0) * 0.55, smooth_lighting);
     let light_factor = f32(light_val) / 15.0;
 
     out.clip_pos = camera.view_proj * vec4<f32>(world_pos, 1.0);
@@ -557,7 +585,9 @@ fn vs_main(
         ao_val = ao11;
         light_val = l11;
     }
-    let ao_factor = 0.45 + (f32(ao_val) / 3.0) * 0.55;
+    let world_flags = u32(max(camera.fog_start_end.w, 0.0) + 0.5);
+    let smooth_lighting = (world_flags & 1u) != 0u;
+    let ao_factor = select(1.0, 0.45 + (f32(ao_val) / 3.0) * 0.55, smooth_lighting);
     let light_factor = f32(light_val) / 15.0;
 
     // Day factor rides in the unused fog_start_end.z slot (see the opaque
@@ -753,7 +783,9 @@ fn vs_main(
         ao_val = ao11;
         light_val = l11;
     }
-    let ao_factor = 0.45 + (f32(ao_val) / 3.0) * 0.55;
+    let world_flags = u32(max(camera.fog_start_end.w, 0.0) + 0.5);
+    let smooth_lighting = (world_flags & 1u) != 0u;
+    let ao_factor = select(1.0, 0.45 + (f32(ao_val) / 3.0) * 0.55, smooth_lighting);
     let light_factor = f32(light_val) / 15.0;
 
     let day_factor = camera.fog_start_end.z;
@@ -870,23 +902,19 @@ pub fn normalized_selection_bounds(a: IVec3, b: IVec3) -> (Vec3, Vec3) {
     (min, max)
 }
 
-pub fn build_overlay_line_vertices(
+/// Build 3D world-space overlay lines (targeted-block wireframe and prefab
+/// capture selection cage) drawn inside `main_pass` against the scaled depth buffer.
+pub fn build_world_overlay_vertices(
     view_proj: &Mat4,
-    aspect: f32,
     target_block: Option<IVec3>,
     selection_box: Option<(IVec3, IVec3)>,
-    hotbar_rects: &[[f32; 4]],
-    selected_slot: usize,
     show_overlays: bool,
 ) -> Vec<OverlayVertex> {
-    // Single gate for every gameplay overlay (3D targeted-block wireframe,
-    // capture selection cage, center crosshair, hotbar outlines). Menus draw
-    // through UiPass instead.
     if !show_overlays {
         return Vec::new();
     }
 
-    let mut verts = Vec::with_capacity(160);
+    let mut verts = Vec::with_capacity(48);
 
     // 1. 3D Wireframe around targeted block (12 edges = 24 vertices)
     if let Some(bpos) = target_block {
@@ -912,7 +940,24 @@ pub fn build_overlay_line_vertices(
         push_box_edges(&mut verts, view_proj, min, max, [0.10, 0.85, 0.95, 1.0]);
     }
 
-    // 2. Center 2D Crosshair
+    verts
+}
+
+/// Build 2D native-resolution HUD overlay lines (center crosshair and hotbar
+/// slot outlines) drawn directly on the swapchain after post-processing.
+pub fn build_hud_overlay_vertices(
+    aspect: f32,
+    hotbar_rects: &[[f32; 4]],
+    selected_slot: usize,
+    show_overlays: bool,
+) -> Vec<OverlayVertex> {
+    if !show_overlays {
+        return Vec::new();
+    }
+
+    let mut verts = Vec::with_capacity(4 + hotbar_rects.len() * 8);
+
+    // Center 2D Crosshair
     let ch_x = 0.018 / aspect.max(0.5);
     let ch_y = 0.018;
     let white = [0.95, 0.95, 0.95, 1.0];
@@ -933,10 +978,7 @@ pub fn build_overlay_line_vertices(
         color: white,
     });
 
-    // 3. Hotbar outlines, in NDC, precomputed by the host from its own
-    // layout. An empty slice draws nothing; the host's own icon/label helper
-    // consumes the same rects, so outlines and labels cannot drift with aspect
-    // ratio or resolution.
+    // Hotbar outlines, in NDC, precomputed by the host from its own layout.
     for (i, rect) in hotbar_rects.iter().enumerate() {
         let (x0, y0, x1, y1) = (rect[0], rect[1], rect[2], rect[3]);
         let is_sel = i == selected_slot;
@@ -965,6 +1007,29 @@ pub fn build_overlay_line_vertices(
     verts
 }
 
+pub fn build_overlay_line_vertices(
+    view_proj: &Mat4,
+    aspect: f32,
+    target_block: Option<IVec3>,
+    selection_box: Option<(IVec3, IVec3)>,
+    hotbar_rects: &[[f32; 4]],
+    selected_slot: usize,
+    show_overlays: bool,
+) -> Vec<OverlayVertex> {
+    // Single gate for every gameplay overlay (3D targeted-block wireframe,
+    // capture selection cage, center crosshair, hotbar outlines). Menus draw
+    // through UiPass instead.
+    let mut verts =
+        build_world_overlay_vertices(view_proj, target_block, selection_box, show_overlays);
+    verts.extend(build_hud_overlay_vertices(
+        aspect,
+        hotbar_rects,
+        selected_slot,
+        show_overlays,
+    ));
+    verts
+}
+
 /// Hook for drawing UI content in the color-only pass that `render_frame`
 /// opens after the world pass.
 ///
@@ -989,7 +1054,7 @@ pub struct VoxelRenderer {
     /// it valid without recreating either handle.
     pub block_texture_view: wgpu::TextureView,
     /// Nearest-filtered sampler matching the block array; shared with the
-    /// icon pipeline so icons read texels exactly like the world does.
+    /// icon pipeline so icons stay crisp regardless of world filtering.
     pub block_texture_sampler: wgpu::Sampler,
     /// Host-supplied shape of the retained texture array. Every upload and
     /// shape check goes through it so the content identity stays host-side.
@@ -1007,21 +1072,29 @@ pub struct VoxelRenderer {
     /// translucent stage together with water.
     pub blend_pipeline: wgpu::RenderPipeline,
     pub overlay_pipeline: wgpu::RenderPipeline,
+    hud_overlay_pipeline: wgpu::RenderPipeline,
     /// Color-only sky pass pipeline (sun/moon/star billboards).
     pub sky_pipeline: wgpu::RenderPipeline,
     pub camera_buffer: wgpu::Buffer,
     pub camera_bind_group: wgpu::BindGroup,
+    camera_bind_group_layout: wgpu::BindGroupLayout,
     pub chunk_bind_group_layout: wgpu::BindGroupLayout,
     /// Per-frame 48-byte sky state (directions, fades, star angle).
     pub sky_uniform_buffer: wgpu::Buffer,
     pub sky_bind_group: wgpu::BindGroup,
+    sky_bind_group_layout: wgpu::BindGroupLayout,
     /// Static sun/moon/star billboard vertices, uploaded once at construction.
     pub sky_vertex_buffer: wgpu::Buffer,
     pub sky_vertex_count: u32,
+    weather_bind_group_layout: wgpu::BindGroupLayout,
     /// Precipitation stage (static fixed-seed billboard buffer, 32-byte
     /// per-frame uniform, alpha-blended pipeline). `Option` makes the
     /// fail-soft contract explicit: `None` simply skips the precip draw.
     weather_stage: Option<WeatherStage>,
+    world_sampler: wgpu::Sampler,
+    graphics_config: GraphicsConfig,
+    scene_targets: SceneTargets,
+    post_processor: PostProcessor,
 }
 
 /// Camera framing for one [`Renderer::render_frame`] invocation.
@@ -1058,12 +1131,326 @@ pub struct FramePresentation<'a> {
     pub ui_pass: Option<&'a dyn UiPass>,
 }
 
+fn create_world_sampler(device: &wgpu::Device, filtering: TextureFiltering) -> wgpu::Sampler {
+    let (mag_filter, min_filter, mipmap_filter, anisotropy_clamp) = filtering.sampler_params();
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("world_block_sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter,
+        min_filter,
+        mipmap_filter,
+        anisotropy_clamp,
+        ..Default::default()
+    })
+}
+
+fn create_camera_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    camera_buffer: &wgpu::Buffer,
+    tex_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("camera_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(tex_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+struct WorldPipelines {
+    voxel_pipeline: wgpu::RenderPipeline,
+    mob_pipeline: wgpu::RenderPipeline,
+    water_pipeline: wgpu::RenderPipeline,
+    blend_pipeline: wgpu::RenderPipeline,
+    overlay_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
+    weather_pipeline: wgpu::RenderPipeline,
+}
+
+fn create_world_pipelines(
+    ctx: &RenderContext,
+    camera_bgl: &wgpu::BindGroupLayout,
+    chunk_bgl: &wgpu::BindGroupLayout,
+    sky_bgl: &wgpu::BindGroupLayout,
+    weather_bgl: &wgpu::BindGroupLayout,
+    target_format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> WorldPipelines {
+    let multisample = wgpu::MultisampleState {
+        count: sample_count,
+        mask: !0,
+        alpha_to_coverage_enabled: false,
+    };
+
+    let mob_pipeline = create_model_pipeline_for(ctx, camera_bgl, target_format, sample_count);
+    let sky_pipeline =
+        sky::create_sky_pipeline_for(ctx, camera_bgl, sky_bgl, target_format, sample_count);
+    let weather_pipeline = weather::create_weather_pipeline_for(
+        ctx,
+        camera_bgl,
+        weather_bgl,
+        target_format,
+        sample_count,
+    );
+
+    let voxel_shader = ctx
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("voxel_shader"),
+            source: wgpu::ShaderSource::Wgsl(VOXEL_SHADER_WGSL.into()),
+        });
+
+    let voxel_layout = ctx
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("voxel_pipeline_layout"),
+            bind_group_layouts: &[camera_bgl, chunk_bgl],
+            push_constant_ranges: &[],
+        });
+
+    let voxel_pipeline = ctx
+        .device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("voxel_pipeline"),
+            layout: Some(&voxel_layout),
+            vertex: wgpu::VertexState {
+                module: &voxel_shader,
+                entry_point: "vs_main",
+                buffers: &[packed_quad_vertex_layout()],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &voxel_shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None, // Planar backface culling is performed analytically in vs_main
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample,
+            multiview: None,
+        });
+
+    // Water pass: same PackedQuad vertex layout as the opaque pipeline but
+    // alpha-blended with depth writes disabled, so translucent water is
+    // occluded by opaque geometry (shared depth buffer, LessEqual) without
+    // ever occluding what is drawn after it. The pipeline layout is the
+    // voxel layout: the shader declares only group 0 binding 0 and group 1
+    // binding 0, while the layout may carry the camera bind group's
+    // texture/sampler entries it never uses (sky.rs precedent).
+    let water_shader = ctx
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("water_shader"),
+            source: wgpu::ShaderSource::Wgsl(WATER_SHADER_WGSL.into()),
+        });
+
+    let water_pipeline = ctx
+        .device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("water_pipeline"),
+            layout: Some(&voxel_layout),
+            vertex: wgpu::VertexState {
+                module: &water_shader,
+                entry_point: "vs_main",
+                buffers: &[packed_quad_vertex_layout()],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &water_shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None, // analytic planar backface cull in vs_main
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample,
+            multiview: None,
+        });
+
+    // Blend pass (glass): the water pipeline descriptor shape — alpha
+    // blending, no depth write, LessEqual against the opaque depth buffer,
+    // no hardware culling — but sampling the block texture array and
+    // returning its alpha. Same PackedQuad vertex layout and shader module
+    // group declarations as voxel/water, so it shares the voxel layout.
+    let blend_shader = ctx
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blend_shader"),
+            source: wgpu::ShaderSource::Wgsl(BLEND_SHADER_WGSL.into()),
+        });
+
+    let blend_pipeline = ctx
+        .device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blend_pipeline"),
+            layout: Some(&voxel_layout),
+            vertex: wgpu::VertexState {
+                module: &blend_shader,
+                entry_point: "vs_main",
+                buffers: &[packed_quad_vertex_layout()],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &blend_shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None, // analytic planar backface cull in vs_main
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample,
+            multiview: None,
+        });
+
+    let overlay_pipeline =
+        create_overlay_pipeline(ctx, "overlay_pipeline", target_format, sample_count, true);
+
+    WorldPipelines {
+        voxel_pipeline,
+        mob_pipeline,
+        water_pipeline,
+        blend_pipeline,
+        overlay_pipeline,
+        sky_pipeline,
+        weather_pipeline,
+    }
+}
+
+fn create_overlay_pipeline(
+    ctx: &RenderContext,
+    label: &str,
+    target_format: wgpu::TextureFormat,
+    sample_count: u32,
+    depth_tested: bool,
+) -> wgpu::RenderPipeline {
+    let overlay_shader = ctx
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("overlay_shader"),
+            source: wgpu::ShaderSource::Wgsl(OVERLAY_SHADER_WGSL.into()),
+        });
+
+    let overlay_layout = ctx
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("overlay_pipeline_layout"),
+            bind_group_layouts: &[],
+            push_constant_ranges: &[],
+        });
+
+    ctx.device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&overlay_layout),
+            vertex: wgpu::VertexState {
+                module: &overlay_shader,
+                entry_point: "vs_main",
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<OverlayVertex>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 16,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &overlay_shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..Default::default()
+            },
+            depth_stencil: depth_tested.then_some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+        })
+}
+
 impl VoxelRenderer {
     pub fn new(
         ctx: &RenderContext,
         block_array_spec: TextureArraySpec,
         sky_geometry: SkyGeometry,
     ) -> Self {
+        let graphics_config = GraphicsConfig::default();
         let block_texture = block_array_spec.create_texture(&ctx.device);
         let tex_view = block_array_spec.create_view(&block_texture);
         let sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1076,6 +1463,7 @@ impl VoxelRenderer {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let world_sampler = create_world_sampler(&ctx.device, graphics_config.texture_filtering);
 
         let camera_uniform = CameraUniform {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
@@ -1127,31 +1515,13 @@ impl VoxelRenderer {
                 ],
             });
 
-        let camera_bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("camera_bg"),
-            layout: &camera_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&tex_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-
-        // Model pipeline (M009/S01-T04, D136): one batched draw for every
-        // visible box-model instance, built on the camera bind group alone. Constructed here because
-        // this is the only place the camera bind group layout is in hand; the
-        // pipeline layout borrows it, so nothing else can be reordered above
-        // it without re-creating the layout.
-        let mob_pipeline = create_model_pipeline(ctx, &camera_bgl);
+        let camera_bind_group = create_camera_bind_group(
+            &ctx.device,
+            &camera_bgl,
+            &camera_buffer,
+            &tex_view,
+            &world_sampler,
+        );
 
         let chunk_bind_group_layout =
             ctx.device
@@ -1177,7 +1547,6 @@ impl VoxelRenderer {
         let sky_uniform_buffer = sky::create_sky_uniform_buffer(&ctx.device);
         let sky_bind_group =
             sky::create_sky_bind_group(&ctx.device, &sky_bind_group_layout, &sky_uniform_buffer);
-        let sky_pipeline = sky::create_sky_pipeline(ctx, &camera_bgl, &sky_bind_group_layout);
         // The static vertex count is derived from the same expansion the
         // buffer factory runs, so the draw can never drift from the ABI.
         let sky_vertex_count = sky::build_sky_vertices(&sky_geometry).len() as u32;
@@ -1192,246 +1561,69 @@ impl VoxelRenderer {
         let weather_uniform_buffer = weather::create_weather_uniform_buffer(&ctx.device);
         let weather_bind_group =
             weather::create_weather_bind_group(&ctx.device, &weather_bgl, &weather_uniform_buffer);
-        let weather_pipeline = weather::create_weather_pipeline(ctx, &camera_bgl, &weather_bgl);
         let (weather_vertex_buffer, weather_vertex_count) =
             weather::create_weather_vertex_buffer(&ctx.device);
+
+        let world_pipelines = create_world_pipelines(
+            ctx,
+            &camera_bgl,
+            &chunk_bind_group_layout,
+            &sky_bind_group_layout,
+            &weather_bgl,
+            graphics_config.scene_format(),
+            graphics_config.sample_count(),
+        );
         let weather_stage = Some(WeatherStage {
-            pipeline: weather_pipeline,
+            pipeline: world_pipelines.weather_pipeline,
             uniform_buffer: weather_uniform_buffer,
             bind_group: weather_bind_group,
             vertex_buffer: weather_vertex_buffer,
             vertex_count: weather_vertex_count,
         });
 
-        let voxel_shader = ctx
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("voxel_shader"),
-                source: wgpu::ShaderSource::Wgsl(VOXEL_SHADER_WGSL.into()),
-            });
+        let hud_overlay_pipeline = create_overlay_pipeline(
+            ctx,
+            "hud_overlay_pipeline",
+            ctx.config.format,
+            1,
+            false,
+        );
 
-        let voxel_layout = ctx
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("voxel_pipeline_layout"),
-                bind_group_layouts: &[&camera_bgl, &chunk_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-
-        let voxel_pipeline = ctx
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("voxel_pipeline"),
-                layout: Some(&voxel_layout),
-                vertex: wgpu::VertexState {
-                    module: &voxel_shader,
-                    entry_point: "vs_main",
-                    buffers: &[packed_quad_vertex_layout()],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &voxel_shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: ctx.config.format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None, // Planar backface culling is performed analytically in vs_main
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            });
-
-        // Water pass: same PackedQuad vertex layout as the opaque pipeline but
-        // alpha-blended with depth writes disabled, so translucent water is
-        // occluded by opaque geometry (shared depth buffer, LessEqual) without
-        // ever occluding what is drawn after it. The pipeline layout is the
-        // voxel layout: the shader declares only group 0 binding 0 and group 1
-        // binding 0, while the layout may carry the camera bind group's
-        // texture/sampler entries it never uses (sky.rs precedent).
-        let water_shader = ctx
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("water_shader"),
-                source: wgpu::ShaderSource::Wgsl(WATER_SHADER_WGSL.into()),
-            });
-
-        let water_pipeline = ctx
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("water_pipeline"),
-                layout: Some(&voxel_layout),
-                vertex: wgpu::VertexState {
-                    module: &water_shader,
-                    entry_point: "vs_main",
-                    buffers: &[packed_quad_vertex_layout()],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &water_shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: ctx.config.format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None, // analytic planar backface cull in vs_main
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            });
-
-        // Blend pass (glass): the water pipeline descriptor shape — alpha
-        // blending, no depth write, LessEqual against the opaque depth buffer,
-        // no hardware culling — but sampling the block texture array and
-        // returning its alpha. Same PackedQuad vertex layout and shader module
-        // group declarations as voxel/water, so it shares the voxel layout.
-        let blend_shader = ctx
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("blend_shader"),
-                source: wgpu::ShaderSource::Wgsl(BLEND_SHADER_WGSL.into()),
-            });
-
-        let blend_pipeline = ctx
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("blend_pipeline"),
-                layout: Some(&voxel_layout),
-                vertex: wgpu::VertexState {
-                    module: &blend_shader,
-                    entry_point: "vs_main",
-                    buffers: &[packed_quad_vertex_layout()],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &blend_shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: ctx.config.format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None, // analytic planar backface cull in vs_main
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            });
-
-        let overlay_shader = ctx
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("overlay_shader"),
-                source: wgpu::ShaderSource::Wgsl(OVERLAY_SHADER_WGSL.into()),
-            });
-
-        let overlay_layout = ctx
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("overlay_pipeline_layout"),
-                bind_group_layouts: &[],
-                push_constant_ranges: &[],
-            });
-
-        let overlay_pipeline = ctx
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("overlay_pipeline"),
-                layout: Some(&overlay_layout),
-                vertex: wgpu::VertexState {
-                    module: &overlay_shader,
-                    entry_point: "vs_main",
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<OverlayVertex>() as wgpu::BufferAddress,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &[
-                            wgpu::VertexAttribute {
-                                offset: 0,
-                                shader_location: 0,
-                                format: wgpu::VertexFormat::Float32x4,
-                            },
-                            wgpu::VertexAttribute {
-                                offset: 16,
-                                shader_location: 1,
-                                format: wgpu::VertexFormat::Float32x4,
-                            },
-                        ],
-                    }],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &overlay_shader,
-                    entry_point: "fs_main",
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: ctx.config.format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::LineList,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-            });
+        let scene_targets = SceneTargets::new(
+            &ctx.device,
+            &graphics_config,
+            ctx.config.width,
+            ctx.config.height,
+        );
+        let post_processor = PostProcessor::new(ctx, &scene_targets);
 
         Self {
             block_texture,
             block_texture_view: tex_view,
             block_texture_sampler: sampler,
             block_array_spec,
-            voxel_pipeline,
-            mob_pipeline,
-            water_pipeline,
-            blend_pipeline,
-            overlay_pipeline,
-            sky_pipeline,
+            voxel_pipeline: world_pipelines.voxel_pipeline,
+            mob_pipeline: world_pipelines.mob_pipeline,
+            water_pipeline: world_pipelines.water_pipeline,
+            blend_pipeline: world_pipelines.blend_pipeline,
+            overlay_pipeline: world_pipelines.overlay_pipeline,
+            hud_overlay_pipeline,
+            sky_pipeline: world_pipelines.sky_pipeline,
             camera_buffer,
             camera_bind_group,
+            camera_bind_group_layout: camera_bgl,
             chunk_bind_group_layout,
             sky_uniform_buffer,
             sky_bind_group,
+            sky_bind_group_layout,
             sky_vertex_buffer,
             sky_vertex_count,
+            weather_bind_group_layout: weather_bgl,
             weather_stage,
+            world_sampler,
+            graphics_config,
+            scene_targets,
+            post_processor,
         }
     }
 
@@ -1458,15 +1650,89 @@ impl VoxelRenderer {
             .upload_layer(&self.block_texture, queue, layer, rgba);
     }
 
-    /// Draw one frame: sky, world, overlays, then the optional UI pass.
-    ///
-    /// The view and presentation inputs are bundled ([`FrameView`],
-    /// [`FramePresentation`]) so the frame entry point stays a focused list of
-    /// the three geometry sources plus the two per-frame bundles.
-    ///
-    // Pass order on the encoder: sky (clears color) -> world (loads color,
-    // clears depth: opaque -> mobs -> cross -> sorted translucent (water +
-    // blend) -> weather) -> overlay -> optional UI (loads color).
+    /// Returns the currently active [`GraphicsConfig`].
+    pub fn graphics_config(&self) -> GraphicsConfig {
+        self.graphics_config
+    }
+
+    /// Diffs `next` against the current [`GraphicsConfig`] and rebuilds only the
+    /// affected sampler, offscreen targets, and/or world pipelines.
+    pub fn apply_graphics_config(&mut self, ctx: &RenderContext, next: GraphicsConfig) {
+        let prev = self.graphics_config;
+        let next = next.clamped();
+        let scope = prev.diff(next);
+        self.graphics_config = next;
+
+        if scope == ReconfigScope::None {
+            return;
+        }
+
+        if prev.texture_filtering != next.texture_filtering {
+            self.world_sampler = create_world_sampler(&ctx.device, next.texture_filtering);
+            self.camera_bind_group = create_camera_bind_group(
+                &ctx.device,
+                &self.camera_bind_group_layout,
+                &self.camera_buffer,
+                &self.block_texture_view,
+                &self.world_sampler,
+            );
+        }
+
+        if scope >= ReconfigScope::Targets {
+            self.scene_targets = SceneTargets::new(
+                &ctx.device,
+                &next,
+                ctx.config.width,
+                ctx.config.height,
+            );
+            self.post_processor
+                .rebuild_bind_groups(&ctx.device, &self.scene_targets);
+        }
+
+        if scope == ReconfigScope::PipelinesAndTargets {
+            let world_pipelines = create_world_pipelines(
+                ctx,
+                &self.camera_bind_group_layout,
+                &self.chunk_bind_group_layout,
+                &self.sky_bind_group_layout,
+                &self.weather_bind_group_layout,
+                next.scene_format(),
+                next.sample_count(),
+            );
+            self.voxel_pipeline = world_pipelines.voxel_pipeline;
+            self.mob_pipeline = world_pipelines.mob_pipeline;
+            self.water_pipeline = world_pipelines.water_pipeline;
+            self.blend_pipeline = world_pipelines.blend_pipeline;
+            self.overlay_pipeline = world_pipelines.overlay_pipeline;
+            self.sky_pipeline = world_pipelines.sky_pipeline;
+            if let Some(stage) = self.weather_stage.as_mut() {
+                stage.pipeline = world_pipelines.weather_pipeline;
+            }
+        }
+    }
+
+    /// Reallocates offscreen scene targets and post-processing bind groups for
+    /// a new surface size; ignores zero dimensions (minimized window).
+    pub fn resize(&mut self, ctx: &RenderContext, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if self.scene_targets.surface_size() == (width, height) {
+            return;
+        }
+        self.scene_targets = SceneTargets::new(&ctx.device, &self.graphics_config, width, height);
+        self.post_processor
+            .rebuild_bind_groups(&ctx.device, &self.scene_targets);
+    }
+
+    /// Draw one frame: sky, world, post-processing chain, native HUD overlays,
+    /// then the optional UI pass.
+    // Pass order on the encoder: sky (clears offscreen color) -> world (loads
+    // color, clears scaled depth: opaque -> mobs -> cross -> sorted
+    // translucent (water + blend) -> weather -> 3D world overlays; MSAA resolves
+    // to scene_color) -> PostProcessor (bloom -> tonemap/grade -> upscale ->
+    // fxaa -> rcas into swapchain) -> native 2D HUD overlays -> optional UI
+    // (loads swapchain color).
     pub fn render_frame(
         &self,
         ctx: &RenderContext,
@@ -1494,25 +1760,34 @@ impl VoxelRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         let aspect = ctx.config.width as f32 / ctx.config.height.max(1) as f32;
-        let vp = camera.view_proj(aspect);
+        let effective_cam = camera.with_effective_z_far(render_distance);
+        let vp = effective_cam.view_proj(aspect);
         let frustum = Frustum::from_view_proj(&vp);
 
         let max_dist = (render_distance * CHUNK_SIZE as i32) as f32;
         // Submersion swaps the palette fog color and the render-distance range
         // for the fixed deep-water shift. Only values change; the 112-byte
-        // CameraUniform layout (and day_factor in fog_start_end.z) is intact.
-        let (fog_color, fog_start, fog_end) = effective_fog(
+        // CameraUniform layout (day_factor in .z, world flags in .w) stays intact.
+        let (fog_color, fog_start, fog_end) = effective_fog_with_toggle(
             sky.underwater,
+            self.graphics_config.fog_enabled,
             sky.fog_color,
             max_dist * 0.65,
             max_dist,
             sky.fog_range_factor,
         );
+        let world_flags =
+            pack_world_flags(self.graphics_config.smooth_lighting, self.graphics_config.hdr);
         let cam_uniform = CameraUniform {
             view_proj: vp.to_cols_array_2d(),
-            camera_pos: [camera.position.x, camera.position.y, camera.position.z, 1.0],
+            camera_pos: [
+                effective_cam.position.x,
+                effective_cam.position.y,
+                effective_cam.position.z,
+                1.0,
+            ],
             fog_color,
-            fog_start_end: [fog_start, fog_end, sky.day_factor, 0.0],
+            fog_start_end: [fog_start, fog_end, sky.day_factor, world_flags],
         };
         ctx.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_uniform));
@@ -1527,22 +1802,43 @@ impl VoxelRenderer {
             bytemuck::bytes_of(&sky.celestial),
         );
 
-        let overlay_verts = build_overlay_line_vertices(
+        let world_overlay_verts = build_world_overlay_vertices(
             &vp,
-            aspect,
             target_block,
             selection_box,
+            show_overlays,
+        );
+        let world_overlay_buf = if world_overlay_verts.is_empty() {
+            None
+        } else {
+            Some(
+                ctx.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("world_overlay_vbuf"),
+                        contents: bytemuck::cast_slice(&world_overlay_verts),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        };
+
+        let hud_overlay_verts = build_hud_overlay_vertices(
+            aspect,
             hotbar_rects,
             selected_slot,
             show_overlays,
         );
-        let overlay_buf = ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("overlay_vbuf"),
-                contents: bytemuck::cast_slice(&overlay_verts),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
+        let hud_overlay_buf = if hud_overlay_verts.is_empty() {
+            None
+        } else {
+            Some(
+                ctx.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("hud_overlay_vbuf"),
+                        contents: bytemuck::cast_slice(&hud_overlay_verts),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        };
 
         // Box-model batch upload (D136): one buffer for the whole visible
         // scene, or no buffer at all when nothing is visible. The overlay
@@ -1561,6 +1857,9 @@ impl VoxelRenderer {
             )
         };
 
+        let (world_color_view, world_resolve_target) =
+            self.scene_targets.world_color_attachment_views();
+
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1570,17 +1869,17 @@ impl VoxelRenderer {
         let mut visible_chunks = 0usize;
 
         // Sky pass: FIRST pass on the encoder, before the world pass. It is
-        // color-only (no depth attachment) and clears the color target to the
-        // palette sky color, then draws the camera-relative sun/moon/star
-        // billboards. It is deliberately UNCONDITIONAL: the world pass below
-        // loads (not clears) the color attachment, so skipping this pass would
-        // present stale or undefined content. Terrain then overwrites sky
-        // pixels wherever geometry lands (occlusion by draw order).
+        // color-only (no depth attachment) and clears the offscreen world color
+        // target to the palette sky color, then draws the camera-relative
+        // sun/moon/star billboards. It is deliberately UNCONDITIONAL: the world
+        // pass below loads (not clears) the color attachment, so skipping this
+        // pass would leave stale or undefined content. Terrain then overwrites
+        // sky pixels wherever geometry lands (occlusion by draw order).
         {
             let mut sky_rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("sky_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: world_color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(sky.clear_color),
@@ -1604,15 +1903,17 @@ impl VoxelRenderer {
         // Precipitation is the only weather-conditional path, and it is a
         // *draw*, never a pass. Derive the draw range and write the 32-byte
         // per-frame uniform only when something will actually be drawn: an
-        // absent stage, an empty static buffer, or Clear weather all skip
-        // both. `weather_vertex_range` selects the live pattern segment
-        // (rain first, snowfall second) so the inactive half is never
-        // processed. Queue writes are ordered ahead of the submit below.
+        // absent stage, an empty static buffer, WeatherDetail::Off, or Clear
+        // weather all skip both. Queue writes are ordered ahead of submit.
         let weather_draw = self.weather_stage.as_ref().and_then(|stage| {
             if stage.vertex_count == 0 {
                 return None;
             }
-            weather::weather_vertex_range(sky.weather).map(|range| (stage, range))
+            weather::weather_vertex_range_for_detail(
+                sky.weather,
+                self.graphics_config.weather_detail,
+            )
+            .map(|range| (stage, range))
         });
         if let Some((stage, _)) = weather_draw {
             let uniform =
@@ -1625,8 +1926,8 @@ impl VoxelRenderer {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
+                    view: world_color_view,
+                    resolve_target: world_resolve_target,
                     ops: wgpu::Operations {
                         // Load: the sky pass already cleared and painted the
                         // color target above. Depth is cleared here as before.
@@ -1635,7 +1936,7 @@ impl VoxelRenderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &ctx.depth_view,
+                    view: self.scene_targets.scaled_depth_view(),
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1662,7 +1963,7 @@ impl VoxelRenderer {
                     continue;
                 }
 
-                let face_mask = visible_face_mask(camera.position, min, max);
+                let face_mask = visible_face_mask(effective_cam.position, min, max);
                 if face_mask == 0 {
                     continue;
                 }
@@ -1749,7 +2050,11 @@ impl VoxelRenderer {
                         && gpu_chunk.blend_quad_count > 0,
                 })
                 .collect();
-            let camera_pos = [camera.position.x, camera.position.y, camera.position.z];
+            let camera_pos = [
+                effective_cam.position.x,
+                effective_cam.position.y,
+                effective_cam.position.z,
+            ];
             rpass.set_bind_group(0, &self.camera_bind_group, &[]);
             for pos in translucent_draw_order(camera_pos, &translucent_chunks) {
                 let Some(gpu_chunk) = store.chunks.get(&pos) else {
@@ -1788,29 +2093,64 @@ impl VoxelRenderer {
 
             // Precipitation stage: strictly AFTER the water loop (rain and
             // snowfall render over the liquid surface, and the box never reads
-            // blocks) and BEFORE the overlay (the selection wireframe,
-            // crosshair and hotbar stay crisp on top). The pipeline writes no
-            // depth, so drops never occlude later draws. `weather_draw` is
-            // `None` for Clear weather or an absent/empty stage — the draw is
-            // skipped, not the pass.
+            // blocks) and BEFORE the world overlay (the selection wireframe
+            // stays crisp on top). The pipeline writes no depth, so drops never
+            // occlude later draws. `weather_draw` is `None` for Clear weather,
+            // `WeatherDetail::Off`, or an absent/empty stage.
             if let Some((stage, range)) = weather_draw {
                 rpass.set_pipeline(&stage.pipeline);
                 rpass.set_bind_group(0, &self.camera_bind_group, &[]);
                 rpass.set_bind_group(1, &stage.bind_group, &[]);
                 rpass.set_vertex_buffer(0, stage.vertex_buffer.slice(..));
-                rpass.draw(range, 0..1);
+                let instances =
+                    weather::weather_instance_count(self.graphics_config.weather_detail);
+                if instances <= 1 {
+                    rpass.draw(range, 0..1);
+                } else {
+                    rpass.draw(range, 0..instances);
+                }
             }
 
-            if !overlay_verts.is_empty() {
+            if let Some(world_overlay_buf) = world_overlay_buf.as_ref() {
                 rpass.set_pipeline(&self.overlay_pipeline);
-                rpass.set_vertex_buffer(0, overlay_buf.slice(..));
-                rpass.draw(0..overlay_verts.len() as u32, 0..1);
+                rpass.set_vertex_buffer(0, world_overlay_buf.slice(..));
+                rpass.draw(0..world_overlay_verts.len() as u32, 0..1);
             }
         }
 
-        // UI pass: second color-only render pass on the same encoder and view,
-        // drawn after the world pass and before submit/present. It loads (not
-        // clears) the color attachment so the world pass output stays visible.
+        // Post-processing chain: Bloom (HDR only) -> Tonemap/Grade -> Spatial
+        // Upscale (FSR 1.0 EASU / Bilinear) -> FXAA -> FSR 1.0 RCAS into `view`.
+        self.post_processor.encode_post_passes(
+            ctx,
+            &mut encoder,
+            &self.scene_targets,
+            &view,
+            &self.graphics_config,
+        );
+
+        // Native-resolution 2D HUD overlays (crosshair + hotbar outlines).
+        if let Some(hud_overlay_buf) = hud_overlay_buf.as_ref() {
+            let mut hud_rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hud_overlay_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            hud_rpass.set_pipeline(&self.hud_overlay_pipeline);
+            hud_rpass.set_vertex_buffer(0, hud_overlay_buf.slice(..));
+            hud_rpass.draw(0..hud_overlay_verts.len() as u32, 0..1);
+        }
+
+        // UI pass: native-resolution glyphon text, HUD icons, and menus,
+        // drawn after post-processing and HUD overlays and before submit/present.
         if let Some(ui) = ui_pass {
             let mut ui_rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ui_pass"),
@@ -2743,6 +3083,135 @@ mod tests {
         assert!(
             src[write_at..].contains("self.block_array_spec.matches_shape(layers)"),
             "the host-supplied spec is the shape guard"
+        );
+    }
+
+    #[test]
+    fn overlay_split_partitions_world_and_hud_vertices_and_respects_show_flag() {
+        let hotbar = synthetic_hotbar_rects();
+        let target = Some(IVec3::new(1, 2, 3));
+        let cage = Some((IVec3::new(-1, 0, -1), IVec3::new(1, 2, 1)));
+
+        let world = build_world_overlay_vertices(&Mat4::IDENTITY, target, cage, true);
+        let hud = build_hud_overlay_vertices(1.77, &hotbar, 2, true);
+        let combined = build_overlay_line_vertices(
+            &Mat4::IDENTITY,
+            1.77,
+            target,
+            cage,
+            &hotbar,
+            2,
+            true,
+        );
+
+        assert_eq!(world.len(), 24 + 24);
+        assert_eq!(hud.len(), 4 + 72);
+        assert_eq!(combined.len(), world.len() + hud.len());
+
+        let all_combined: Vec<_> = world.iter().chain(hud.iter()).collect();
+        for (a, b) in combined.iter().zip(all_combined) {
+            assert_eq!(a.clip_pos, b.clip_pos);
+            assert_eq!(a.color, b.color);
+        }
+
+        assert!(build_world_overlay_vertices(&Mat4::IDENTITY, target, cage, false).is_empty());
+        assert!(build_hud_overlay_vertices(1.77, &hotbar, 2, false).is_empty());
+        assert!(build_overlay_line_vertices(&Mat4::IDENTITY, 1.77, target, cage, &hotbar, 2, false).is_empty());
+    }
+
+    #[test]
+    fn effective_fog_with_toggle_disables_air_fog_and_preserves_underwater() {
+        let palette_fog = [0.53, 0.76, 0.96, 1.0];
+
+        let enabled = effective_fog_with_toggle(false, true, palette_fog, 300.0, 512.0, 0.75);
+        assert_eq!(
+            enabled,
+            effective_fog(false, palette_fog, 300.0, 512.0, 0.75)
+        );
+
+        let disabled = effective_fog_with_toggle(false, false, palette_fog, 300.0, 512.0, 0.75);
+        assert_eq!(disabled.0, palette_fog);
+        assert!(
+            disabled.1 >= 1.0e8 && disabled.2 > disabled.1,
+            "disabled air fog must push fog_start >= 1e8, got ({}, {})",
+            disabled.1,
+            disabled.2
+        );
+
+        let underwater_disabled =
+            effective_fog_with_toggle(true, false, palette_fog, 300.0, 512.0, 0.75);
+        assert_eq!(
+            underwater_disabled,
+            (
+                UNDERWATER_FOG_COLOR,
+                UNDERWATER_FOG_START,
+                UNDERWATER_FOG_END
+            )
+        );
+    }
+
+    #[test]
+    fn world_shaders_decode_smooth_lighting_flag_and_validate_with_naga() {
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        );
+
+        for (name, shader) in [
+            ("VOXEL_SHADER_WGSL", VOXEL_SHADER_WGSL),
+            ("WATER_SHADER_WGSL", WATER_SHADER_WGSL),
+            ("BLEND_SHADER_WGSL", BLEND_SHADER_WGSL),
+        ] {
+            assert!(
+                shader.contains("camera.fog_start_end.w"),
+                "{name} must decode world flags from camera.fog_start_end.w"
+            );
+            assert!(
+                shader.contains("smooth_lighting"),
+                "{name} must compute smooth_lighting toggle"
+            );
+            assert!(
+                shader.contains("select(1.0, 0.45 + (f32(ao_val) / 3.0) * 0.55, smooth_lighting)"),
+                "{name} must bypass AO when smooth_lighting is false"
+            );
+
+            let module = wgpu::naga::front::wgsl::parse_str(shader)
+                .unwrap_or_else(|err| panic!("{name} failed parse: {}", err.emit_to_string(shader)));
+            validator
+                .validate(&module)
+                .unwrap_or_else(|err| panic!("{name} failed naga validation: {err:?}"));
+        }
+
+        let overlay_mod = wgpu::naga::front::wgsl::parse_str(OVERLAY_SHADER_WGSL)
+            .expect("OVERLAY_SHADER_WGSL parses");
+        validator
+            .validate(&overlay_mod)
+            .expect("OVERLAY_SHADER_WGSL validates");
+    }
+
+    #[test]
+    fn renderer_wires_offscreen_scene_targets_post_chain_and_native_hud() {
+        let src = include_str!("pipeline.rs");
+        let code = &src[..src.find("#[cfg(test)]").expect("test module marker")];
+
+        assert!(code.contains("pub fn graphics_config(&self) -> GraphicsConfig"));
+        assert!(code.contains("pub fn apply_graphics_config(&mut self, ctx: &RenderContext, next: GraphicsConfig)"));
+        assert!(code.contains("pub fn resize(&mut self, ctx: &RenderContext, width: u32, height: u32)"));
+        assert!(code.contains("camera.with_effective_z_far(render_distance)"));
+        assert!(code.contains("pack_world_flags("));
+        assert!(code.contains("effective_fog_with_toggle("));
+        assert!(code.contains("world_sampler"));
+        assert!(code.contains("hud_overlay_pipeline"));
+        assert!(code.contains("encode_post_passes("));
+        assert!(code.contains("label: Some(\"hud_overlay_pass\")"));
+
+        let main_at = code.find("label: Some(\"main_pass\")").expect("main_pass");
+        let post_at = code.find("encode_post_passes(").expect("encode_post_passes");
+        let hud_at = code.find("label: Some(\"hud_overlay_pass\")").expect("hud_overlay_pass");
+        let ui_at = code.find("label: Some(\"ui_pass\")").expect("ui_pass");
+        assert!(
+            main_at < post_at && post_at < hud_at && hud_at < ui_at,
+            "order must be main_pass -> encode_post_passes -> hud_overlay_pass -> ui_pass"
         );
     }
 }

@@ -196,10 +196,15 @@ fn rotate_z(dir: vec3<f32>, angle: f32) -> vec3<f32> {
 fn vs_main(vertex: SkyVertex) -> VertexOutput {
     var body_dir = vertex.dir;
     var alpha = 1.0;
+    var sun_boost = 1.0;
 
     if (vertex.kind == 1u) {
         body_dir = sky.sun_dir.xyz;
         alpha = sky.params.x;
+        let world_flags = u32(max(camera.fog_start_end.w, 0.0) + 0.5);
+        if ((world_flags & 2u) != 0u) {
+            sun_boost = 1.8;
+        }
     } else if (vertex.kind == 2u) {
         body_dir = sky.moon_dir.xyz;
         alpha = sky.params.y;
@@ -229,7 +234,7 @@ fn vs_main(vertex: SkyVertex) -> VertexOutput {
 
     var out: VertexOutput;
     out.clip_pos = camera.view_proj * vec4<f32>(world, 1.0);
-    out.color = vec4<f32>(vertex.color.rgb, vertex.color.a * alpha);
+    out.color = vec4<f32>(vertex.color.rgb * sun_boost, vertex.color.a * alpha);
     // Pass the quad corner through for the per-fragment star mask. The kind
     // tags are 0/1/2, exact in f32, so plain interpolation is safe.
     out.corner = vertex.corner;
@@ -314,6 +319,17 @@ pub fn create_sky_pipeline(
     camera_bgl: &wgpu::BindGroupLayout,
     sky_bgl: &wgpu::BindGroupLayout,
 ) -> wgpu::RenderPipeline {
+    create_sky_pipeline_for(ctx, camera_bgl, sky_bgl, ctx.config.format, 1)
+}
+
+/// Sky pipeline targeting a specific offscreen `target_format` and MSAA `sample_count`.
+pub fn create_sky_pipeline_for(
+    ctx: &RenderContext,
+    camera_bgl: &wgpu::BindGroupLayout,
+    sky_bgl: &wgpu::BindGroupLayout,
+    target_format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> wgpu::RenderPipeline {
     let shader = ctx
         .device
         .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -372,7 +388,7 @@ pub fn create_sky_pipeline(
                 module: &shader,
                 entry_point: "fs_main",
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: ctx.config.format,
+                    format: target_format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -383,7 +399,11 @@ pub fn create_sky_pipeline(
                 ..Default::default()
             },
             depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview: None,
         })
 }
@@ -525,5 +545,25 @@ mod tests {
                 && !SKY_SHADER_WGSL.contains("in.kind > 0.5"),
             "the mask must be star-only, never applied to sun/moon"
         );
+    }
+
+    #[test]
+    fn sky_shader_boosts_sun_in_hdr_and_validates_with_naga() {
+        assert!(
+            SKY_SHADER_WGSL.contains("camera.fog_start_end.w"),
+            "sky vertex shader must decode hdr world flag from fog_start_end.w"
+        );
+        assert!(
+            SKY_SHADER_WGSL.contains("sun_boost"),
+            "sky vertex shader must boost sun luminance when HDR is active"
+        );
+        let module =
+            wgpu::naga::front::wgsl::parse_str(SKY_SHADER_WGSL).expect("SKY_SHADER_WGSL parses");
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("SKY_SHADER_WGSL validates");
     }
 }

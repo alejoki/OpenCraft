@@ -135,6 +135,16 @@ pub fn create_model_pipeline(
     ctx: &RenderContext,
     camera_bgl: &wgpu::BindGroupLayout,
 ) -> wgpu::RenderPipeline {
+    create_model_pipeline_for(ctx, camera_bgl, ctx.config.format, 1)
+}
+
+/// Create the single batched model pipeline targeting `target_format` and MSAA `sample_count`.
+pub fn create_model_pipeline_for(
+    ctx: &RenderContext,
+    camera_bgl: &wgpu::BindGroupLayout,
+    target_format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> wgpu::RenderPipeline {
     let shader = ctx
         .device
         .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -163,7 +173,7 @@ pub fn create_model_pipeline(
                 module: &shader,
                 entry_point: "fs_main",
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: ctx.config.format,
+                    format: target_format,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -183,7 +193,11 @@ pub fn create_model_pipeline(
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview: None,
         })
 }
@@ -272,5 +286,23 @@ mod tests {
             MODEL_CAMERA_UNIFORM_BYTES,
             7 * std::mem::size_of::<[f32; 4]>()
         );
+    }
+
+    #[test]
+    fn model_pipeline_for_exists_and_shader_validates_with_naga() {
+        let src = include_str!("model.rs");
+        let code = &src[..src.find("#[cfg(test)]").expect("test module marker")];
+        assert!(code.contains("pub fn create_model_pipeline_for("));
+        assert!(code.contains("count: sample_count"));
+        assert!(code.contains("format: target_format"));
+
+        let module = wgpu::naga::front::wgsl::parse_str(MODEL_SHADER_WGSL)
+            .expect("MODEL_SHADER_WGSL parses");
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("MODEL_SHADER_WGSL validates");
     }
 }
