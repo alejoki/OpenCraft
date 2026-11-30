@@ -7841,6 +7841,7 @@ mod tests {
             vsync: true,
             pack_stack: Vec::new(),
             volume: 100,
+            ..Settings::default()
         };
         let mut menu = menu::SettingsMenu::new();
         menu.set_category(menu::SettingsCategory::Graphics);
