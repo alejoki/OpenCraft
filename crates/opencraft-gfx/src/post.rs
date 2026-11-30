@@ -1987,9 +1987,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let bound_low = -min(mn4, e) / max(4.0 * mx4, vec3<f32>(1e-5));
     let bound_high = (vec3<f32>(1.0) - max(mx4, e)) / min(4.0 * mn4 - vec3<f32>(4.0), vec3<f32>(-1e-5));
     let lobe_rgb = max(bound_low, bound_high);
-    let lobe = max(-0.25, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0)) * sharpness;
+    // Clamp negative lobe to AMD FSR_RCAS_LIMIT (-(0.25 - 1/16) = -0.1875) so
+    // `1.0 + 4.0 * lobe >= 0.25` always holds even on flat regions at sharpness = 1.0.
+    let lobe = max(-0.1875, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0)) * sharpness;
 
-    let rcas = (e + (b + d + f + h) * lobe) / (1.0 + 4.0 * lobe);
+    let rcas = (e + (b + d + f + h) * lobe) / max(1.0 + 4.0 * lobe, 1e-5);
     var result = clamp(rcas, vec3<f32>(0.0), vec3<f32>(1.0));
     if post.flags.y > 0.5 {
         result = srgb_to_linear(result);
@@ -2104,6 +2106,8 @@ mod tests {
         assert!(TONEMAP_GRADE_WGSL.contains("Reinhard"));
         assert!(UPSCALE_EASU_WGSL.contains("EASU"));
         assert!(RCAS_WGSL.contains("RCAS"));
+        assert!(RCAS_WGSL.contains("-0.1875"));
+        assert!(RCAS_WGSL.contains("max(1.0 + 4.0 * lobe, 1e-5)"));
         assert!(FXAA_WGSL.contains("FXAA"));
     }
 
