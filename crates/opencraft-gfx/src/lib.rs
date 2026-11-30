@@ -17,6 +17,7 @@
 //! `opencraft-core` for neutral math and never depends on the game crate.
 
 pub mod buffer;
+pub mod config;
 pub mod context;
 pub mod mesh;
 pub mod model;
