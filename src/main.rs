@@ -11,7 +11,7 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::monitor::{MonitorHandle, VideoModeHandle};
+use winit::monitor::VideoModeHandle;
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
@@ -446,9 +446,39 @@ fn collect_resolutions(extra: impl IntoIterator<Item = (u32, u32)>) -> Vec<Resol
         .collect()
 }
 
-/// Available display resolutions starting with [`Resolution::Native`], merging
-/// [`STANDARD_RESOLUTIONS`] and the current/primary monitor's video modes.
-fn available_resolutions(window: Option<&Window>) -> Vec<Resolution> {
+/// Build the deduplicated, sorted resolution list for `mode` starting with
+/// [`Resolution::Native`]. `Fullscreen` restricts choices to `monitor_modes`
+/// (never injecting unsupported `STANDARD_RESOLUTIONS`), `Borderless` exposes
+/// only [`Resolution::Native`], and `Windowed` merges [`STANDARD_RESOLUTIONS`]
+/// with `monitor_modes`.
+fn collect_resolutions_for_mode(
+    mode: WindowMode,
+    monitor_modes: impl IntoIterator<Item = (u32, u32)>,
+) -> Vec<Resolution> {
+    match mode {
+        WindowMode::Windowed => collect_resolutions(monitor_modes),
+        WindowMode::Borderless => vec![Resolution::Native],
+        WindowMode::Fullscreen => {
+            let unique: BTreeSet<(u32, u32)> = monitor_modes
+                .into_iter()
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .collect();
+            std::iter::once(Resolution::Native)
+                .chain(
+                    unique
+                        .into_iter()
+                        .map(|(width, height)| Resolution::Custom { width, height }),
+                )
+                .collect()
+        }
+    }
+}
+
+/// Available display resolutions for `mode` starting with [`Resolution::Native`].
+fn available_resolutions_for_mode(window: Option<&Window>, mode: WindowMode) -> Vec<Resolution> {
+    if mode == WindowMode::Borderless {
+        return vec![Resolution::Native];
+    }
     let monitor = window.and_then(|w| w.current_monitor().or_else(|| w.primary_monitor()));
     let modes: Vec<(u32, u32)> = monitor
         .map(|m| {
@@ -460,7 +490,12 @@ fn available_resolutions(window: Option<&Window>) -> Vec<Resolution> {
                 .collect()
         })
         .unwrap_or_default();
-    collect_resolutions(modes)
+    collect_resolutions_for_mode(mode, modes)
+}
+
+#[cfg(test)]
+fn available_resolutions(window: Option<&Window>) -> Vec<Resolution> {
+    available_resolutions_for_mode(window, WindowMode::Windowed)
 }
 
 fn is_wayland_display(window: &Window) -> bool {
@@ -470,89 +505,184 @@ fn is_wayland_display(window: &Window) -> bool {
     )
 }
 
-fn select_exclusive_video_mode(
-    monitor: &MonitorHandle,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VideoModeSpec {
+    width: u32,
+    height: u32,
+    refresh_rate_millihertz: u32,
+    bit_depth: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FullscreenPlan {
+    mode: WindowMode,
+    resolution: Resolution,
+    video_mode_index: Option<usize>,
+    notice: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowModeOutcome {
+    mode: WindowMode,
+    resolution: Resolution,
+    notice: Option<&'static str>,
+}
+
+fn select_exclusive_video_mode_index(
+    monitor_size: Option<(u32, u32)>,
+    modes: &[VideoModeSpec],
     res: Resolution,
-) -> Option<VideoModeHandle> {
+) -> Option<usize> {
     let target = match res {
         Resolution::Custom { width, height } => Some((width, height)),
-        Resolution::Native => {
-            let size = monitor.size();
-            (size.width > 0 && size.height > 0).then_some((size.width, size.height))
-        }
+        Resolution::Native => monitor_size.filter(|&(w, h)| w > 0 && h > 0),
     };
-    let modes: Vec<_> = monitor.video_modes().collect();
     if let Some((tw, th)) = target {
-        if let Some(exact) = modes
+        if let Some((idx, _)) = modes
             .iter()
-            .filter(|m| {
-                let s = m.size();
-                s.width == tw && s.height == th
-            })
-            .max_by_key(|m| (m.refresh_rate_millihertz(), m.bit_depth()))
+            .enumerate()
+            .filter(|(_, m)| m.width == tw && m.height == th)
+            .max_by_key(|(_, m)| (m.refresh_rate_millihertz, m.bit_depth))
         {
-            return Some(exact.clone());
+            return Some(idx);
         }
         if matches!(res, Resolution::Custom { .. }) {
             return None;
         }
     }
-    modes.into_iter().max_by_key(|m| {
-        let s = m.size();
-        (
-            u64::from(s.width) * u64::from(s.height),
-            m.refresh_rate_millihertz(),
-            m.bit_depth(),
-        )
-    })
+    modes
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, m)| {
+            (
+                u64::from(m.width) * u64::from(m.height),
+                m.refresh_rate_millihertz,
+                m.bit_depth,
+            )
+        })
+        .map(|(idx, _)| idx)
+}
+
+/// Resolve an exclusive fullscreen request cleanly. Only Wayland or monitors
+/// with zero exclusive modes fall back to [`WindowMode::Borderless`]; when a
+/// custom resolution lacks an exact exclusive mode on an otherwise capable
+/// monitor, fall back to [`Resolution::Native`] instead of trapping the user
+/// in `Borderless`.
+fn plan_fullscreen_mode(
+    is_wayland: bool,
+    monitor_size: Option<(u32, u32)>,
+    modes: &[VideoModeSpec],
+    requested_res: Resolution,
+) -> FullscreenPlan {
+    if is_wayland {
+        return FullscreenPlan {
+            mode: WindowMode::Borderless,
+            resolution: requested_res,
+            video_mode_index: None,
+            notice: Some("Exclusive fullscreen unavailable on Wayland; using Borderless"),
+        };
+    }
+    if modes.is_empty() {
+        return FullscreenPlan {
+            mode: WindowMode::Borderless,
+            resolution: requested_res,
+            video_mode_index: None,
+            notice: Some("Exclusive fullscreen unavailable on this monitor; using Borderless"),
+        };
+    }
+    if let Some(idx) = select_exclusive_video_mode_index(monitor_size, modes, requested_res) {
+        return FullscreenPlan {
+            mode: WindowMode::Fullscreen,
+            resolution: requested_res,
+            video_mode_index: Some(idx),
+            notice: None,
+        };
+    }
+    match select_exclusive_video_mode_index(monitor_size, modes, Resolution::Native) {
+        Some(idx) => FullscreenPlan {
+            mode: WindowMode::Fullscreen,
+            resolution: Resolution::Native,
+            video_mode_index: Some(idx),
+            notice: Some("Requested resolution unavailable in Fullscreen; using Native"),
+        },
+        None => FullscreenPlan {
+            mode: WindowMode::Borderless,
+            resolution: requested_res,
+            video_mode_index: None,
+            notice: Some("Exclusive fullscreen unavailable for this resolution; using Borderless"),
+        },
+    }
 }
 
 /// Apply the requested [`WindowMode`] and [`Resolution`] to `window`, returning
-/// the effective mode. Exclusive fullscreen falls back gracefully to
-/// [`WindowMode::Borderless`] with a non-blocking menu notice on Wayland or
-/// when no compatible monitor video mode exists.
+/// the effective mode, effective resolution, and any fallback notice.
 fn apply_window_mode_and_resolution(
     window: &Window,
     mode: WindowMode,
     res: Resolution,
-    menu: &mut menu::SettingsMenu,
-) -> WindowMode {
+) -> WindowModeOutcome {
     match mode {
         WindowMode::Windowed => {
             window.set_fullscreen(None);
             if let Resolution::Custom { width, height } = res {
                 let _ = window.request_inner_size(PhysicalSize::new(width.max(1), height.max(1)));
             }
-            WindowMode::Windowed
+            WindowModeOutcome {
+                mode: WindowMode::Windowed,
+                resolution: res,
+                notice: None,
+            }
         }
         WindowMode::Borderless => {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-            WindowMode::Borderless
+            WindowModeOutcome {
+                mode: WindowMode::Borderless,
+                resolution: res,
+                notice: None,
+            }
         }
         WindowMode::Fullscreen => {
-            if is_wayland_display(window) {
-                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-                menu.set_message("Exclusive fullscreen unavailable on Wayland; using Borderless");
-                return WindowMode::Borderless;
-            }
+            let is_wayland = is_wayland_display(window);
             let monitor = window
                 .current_monitor()
                 .or_else(|| window.primary_monitor());
-            match monitor
+            let monitor_size = monitor.as_ref().map(|m| {
+                let s = m.size();
+                (s.width, s.height)
+            });
+            let handles: Vec<VideoModeHandle> = monitor
                 .as_ref()
-                .and_then(|m| select_exclusive_video_mode(m, res))
+                .map(|m| m.video_modes().collect())
+                .unwrap_or_default();
+            let specs: Vec<VideoModeSpec> = handles
+                .iter()
+                .map(|m| {
+                    let s = m.size();
+                    VideoModeSpec {
+                        width: s.width,
+                        height: s.height,
+                        refresh_rate_millihertz: m.refresh_rate_millihertz(),
+                        bit_depth: m.bit_depth(),
+                    }
+                })
+                .collect();
+            let plan = plan_fullscreen_mode(is_wayland, monitor_size, &specs, res);
+            match plan
+                .video_mode_index
+                .and_then(|idx| handles.get(idx))
+                .cloned()
             {
                 Some(vm) => {
                     window.set_fullscreen(Some(Fullscreen::Exclusive(vm)));
-                    WindowMode::Fullscreen
                 }
                 None => {
                     window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-                    menu.set_message(
-                        "Exclusive fullscreen unavailable for this resolution; using Borderless",
-                    );
-                    WindowMode::Borderless
                 }
+            }
+            WindowModeOutcome {
+                mode: plan.mode,
+                resolution: plan.resolution,
+                notice: plan.notice,
             }
         }
     }
@@ -1598,6 +1728,24 @@ fn save_settings_or_warn(menu: &mut menu::SettingsMenu, settings: &Settings, pat
     }
 }
 
+/// Append a startup/runtime notice onto an existing transient screen message
+/// slot, joining with `sep` if a message is already active.
+fn append_transient_notice(slot: &mut Option<MenuMessage>, notice: &str, sep: &str) {
+    match slot {
+        Some(existing) if !existing.text.is_empty() => {
+            existing.text.push_str(sep);
+            existing.text.push_str(notice);
+            existing.ticks_left = menu::MESSAGE_TICKS;
+        }
+        _ => {
+            *slot = Some(MenuMessage {
+                text: notice.to_string(),
+                ticks_left: menu::MESSAGE_TICKS,
+            });
+        }
+    }
+}
+
 /// Route one gameplay key event through the loaded keybind map (S04-T03).
 /// Returns whether `code` is a bound gameplay key. Press sets the
 /// `InputState` flag, release clears it — both transitions route through
@@ -1977,6 +2125,10 @@ struct GameApp {
     /// Loaded player settings (settings.toml, or defaults on any load
     /// failure): the single in-memory source of truth the menu edits.
     settings: Settings,
+    /// Runtime display mode actually active on the OS window (may differ from
+    /// `settings.window_mode` when startup fullscreen falls back to Borderless,
+    /// so unrelated setting saves do not overwrite the persisted preference).
+    effective_window_mode: WindowMode,
     /// Startup load warnings, surfaced as the menu's initial message on the
     /// first open (MEM009/D006: warnings are data displayed in-menu, never
     /// logged — the crate stays log-free).
@@ -2492,6 +2644,7 @@ impl GameApp {
             frame_count: 0,
             last_overlay_text: String::new(),
             cursor_pos: None,
+            effective_window_mode: settings.window_mode,
             settings,
             startup_warnings,
             startup_warnings_shown: false,
@@ -3171,15 +3324,54 @@ impl GameApp {
         save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
     }
 
+    fn apply_startup_window_outcome(&mut self, outcome: WindowModeOutcome) {
+        self.effective_window_mode = outcome.mode;
+        self.settings.fullscreen = self.settings.window_mode != WindowMode::Windowed;
+        if let Some(notice) = outcome.notice {
+            let field = if outcome.mode != self.settings.window_mode {
+                "video.window_mode"
+            } else {
+                "video.resolution"
+            };
+            self.startup_warnings.push(SettingsWarning {
+                field: field.to_string(),
+                reason: notice.to_string(),
+            });
+            if self.startup_warnings_shown {
+                self.menu.set_message(notice);
+            }
+            match self.lifecycle.screen() {
+                LifecycleScreen::MainMenu => {
+                    append_transient_notice(&mut self.main_menu_message, notice, " | ");
+                }
+                LifecycleScreen::Playing => {
+                    append_transient_notice(&mut self.game_message, notice, "; ");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn apply_window_mode_outcome(&mut self, outcome: WindowModeOutcome) {
+        self.effective_window_mode = outcome.mode;
+        self.settings.window_mode = outcome.mode;
+        self.settings.fullscreen = outcome.mode != WindowMode::Windowed;
+        if outcome.mode == WindowMode::Fullscreen {
+            self.settings.resolution = outcome.resolution;
+        }
+        if let Some(notice) = outcome.notice {
+            self.menu.set_message(notice);
+        }
+    }
+
     fn apply_window_display_mode(
         &mut self,
         window: &Window,
         requested: WindowMode,
         res: Resolution,
     ) {
-        let effective = apply_window_mode_and_resolution(window, requested, res, &mut self.menu);
-        self.settings.window_mode = effective;
-        self.settings.fullscreen = effective != WindowMode::Windowed;
+        let outcome = apply_window_mode_and_resolution(window, requested, res);
+        self.apply_window_mode_outcome(outcome);
     }
 
     fn apply_graphics_preset(&mut self, preset: GraphicsPreset) {
@@ -3296,7 +3488,8 @@ impl GameApp {
                 if self.settings.window_mode == WindowMode::Borderless {
                     return false;
                 }
-                let available = available_resolutions(Some(window));
+                let available =
+                    available_resolutions_for_mode(Some(window), self.settings.window_mode);
                 let next = menu::cycle_resolution(self.settings.resolution, &available, direction);
                 self.settings.resolution = next;
                 if self.settings.window_mode == WindowMode::Windowed && next == Resolution::Native {
@@ -4806,14 +4999,12 @@ impl ApplicationHandler for GameApp {
         // are the single source of truth for video parameters). The vsync
         // setting is passed into `RenderContext::new`, so the surface is
         // configured with the right present mode from the first frame.
-        let effective_mode = apply_window_mode_and_resolution(
+        let outcome = apply_window_mode_and_resolution(
             &window,
             self.settings.window_mode,
             self.settings.resolution,
-            &mut self.menu,
         );
-        self.settings.window_mode = effective_mode;
-        self.settings.fullscreen = effective_mode != WindowMode::Windowed;
+        self.apply_startup_window_outcome(outcome);
 
         // Startup cursor state follows the lifecycle screen set in
         // GameApp::new (the CLI bypass decision): a CLI-flag launch enters
@@ -33228,6 +33419,15 @@ selected_name_secs = 0.5
             "resumed must apply initial window mode and resolution"
         );
         assert!(
+            resumed.contains("self.apply_startup_window_outcome("),
+            "resumed must apply startup display outcome without mutating settings.window_mode"
+        );
+        let resumed_assign = ["self.settings.window_mode", " ="].concat();
+        assert!(
+            !resumed.contains(&resumed_assign),
+            "resumed must not overwrite self.settings.window_mode on startup fallback"
+        );
+        assert!(
             resumed.contains(
                 "renderer.apply_graphics_config(&ctx, self.settings.to_graphics_config())"
             ),
@@ -33298,5 +33498,298 @@ selected_name_secs = 0.5
             settings_click.contains("self.settings.window_mode == WindowMode::Borderless"),
             "Resolution clicks must stay disabled in Borderless mode"
         );
+        assert!(
+            settings_click.contains(
+                "available_resolutions_for_mode(Some(window), self.settings.window_mode)"
+            ),
+            "Resolution cycling must scope choices to the active WindowMode"
+        );
+    }
+
+    #[test]
+    fn startup_fullscreen_fallback_preserves_window_mode_and_surfaces_notice() {
+        use opencraft::settings::{load_with_warnings, WindowMode};
+        use opencraft::ui::SettingsCaller;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.toml");
+        std::fs::write(
+            &settings_path,
+            "[video]\nwindow_mode = \"fullscreen\"\nfullscreen = true\nfov = \"bad\"\n",
+        )
+        .expect("write settings");
+
+        let mut app = GameApp::new_with_paths(
+            CliConfig::parse_args(Vec::<String>::new()),
+            WorldSession::new_session(
+                1,
+                PathBuf::from("/nonexistent/initial.mcvx"),
+                DEFAULT_SEASON_LENGTH_DAYS,
+            ),
+            settings_path.clone(),
+            dir.path().join("background/background.mcvx"),
+        );
+        assert_eq!(app.lifecycle.screen(), LifecycleScreen::MainMenu);
+        assert_eq!(app.settings.window_mode, WindowMode::Fullscreen);
+        assert!(app.settings.fullscreen);
+
+        let fallback_notice = "Exclusive fullscreen unavailable on Wayland; using Borderless";
+        app.apply_startup_window_outcome(WindowModeOutcome {
+            mode: WindowMode::Borderless,
+            resolution: Resolution::Native,
+            notice: Some(fallback_notice),
+        });
+
+        // Runtime effective mode tracks Borderless, while persisted preference stays Fullscreen.
+        assert_eq!(app.effective_window_mode, WindowMode::Borderless);
+        assert_eq!(app.settings.window_mode, WindowMode::Fullscreen);
+        assert!(app.settings.fullscreen);
+        assert!(
+            app.main_menu_message
+                .as_ref()
+                .is_some_and(|m| m.text.contains(fallback_notice)),
+            "startup fallback notice must be visible on MainMenu immediately"
+        );
+
+        // Changing an unrelated setting later must not clobber window_mode = "fullscreen".
+        app.apply_stepped_row_adjust(MenuRow::Volume, AdjustDirection::Down);
+        let (reloaded, warnings) = load_with_warnings(&settings_path);
+        assert!(
+            warnings.is_empty(),
+            "saved settings reload cleanly: {warnings:?}"
+        );
+        assert_eq!(reloaded.window_mode, WindowMode::Fullscreen);
+        assert!(reloaded.fullscreen);
+
+        // Sitting on MainMenu beyond MESSAGE_TICKS must not expire the Settings startup notice,
+        // and entering Settings must display both prior startup warnings and the fallback notice.
+        for _ in 0..(menu::MESSAGE_TICKS + 10) {
+            app.menu.tick();
+            tick_transient_message(&mut app.main_menu_message);
+        }
+        assert!(app.main_menu_message.is_none());
+        app.enter_screen(LifecycleScreen::Settings(SettingsCaller::MainMenu));
+        let msg = app
+            .menu
+            .message
+            .as_ref()
+            .expect("startup fallback notice must survive into Settings entry");
+        assert!(
+            msg.text.contains("video.fov"),
+            "existing startup warnings must not be lost: {}",
+            msg.text
+        );
+        assert!(
+            msg.text.contains(fallback_notice),
+            "fallback notice must survive into Settings entry alongside startup warnings: {}",
+            msg.text
+        );
+
+        // Playing startup path (e.g. CLI --new launch) also preserves window_mode and
+        // surfaces the fallback notice into both game_message and startup_warnings.
+        let mut playing_app = GameApp::new_with_paths(
+            CliConfig::parse_args(["--new"]),
+            WorldSession::new_session(2, dir.path().join("world.mcvx"), DEFAULT_SEASON_LENGTH_DAYS),
+            settings_path.clone(),
+            dir.path().join("background/background.mcvx"),
+        );
+        playing_app.settings.window_mode = WindowMode::Fullscreen;
+        playing_app.settings.fullscreen = true;
+        playing_app.settings.resolution = Resolution::Custom {
+            width: 1280,
+            height: 720,
+        };
+        playing_app.game_message = Some(MenuMessage {
+            text: "existing notice".to_string(),
+            ticks_left: menu::MESSAGE_TICKS,
+        });
+        assert_eq!(playing_app.lifecycle.screen(), LifecycleScreen::Playing);
+        let res_notice = "Requested resolution unavailable in Fullscreen; using Native";
+        playing_app.apply_startup_window_outcome(WindowModeOutcome {
+            mode: WindowMode::Fullscreen,
+            resolution: Resolution::Native,
+            notice: Some(res_notice),
+        });
+        assert_eq!(playing_app.effective_window_mode, WindowMode::Fullscreen);
+        assert_eq!(playing_app.settings.window_mode, WindowMode::Fullscreen);
+        assert!(playing_app.settings.fullscreen);
+        assert_eq!(
+            playing_app.settings.resolution,
+            Resolution::Custom {
+                width: 1280,
+                height: 720,
+            }
+        );
+        let game_msg = playing_app
+            .game_message
+            .as_ref()
+            .expect("Playing startup fallback must append to game_message");
+        assert!(game_msg.text.contains("existing notice"));
+        assert!(game_msg.text.contains(res_notice));
+        assert!(
+            playing_app
+                .startup_warnings
+                .iter()
+                .any(|w| w.field == "video.resolution" && w.reason == res_notice),
+            "resolution fallback must record video.resolution warning: {:?}",
+            playing_app.startup_warnings
+        );
+    }
+
+    #[test]
+    fn available_resolutions_for_mode_scopes_fullscreen_and_borderless() {
+        use opencraft::settings::{Resolution, WindowMode, STANDARD_RESOLUTIONS};
+
+        let monitor_modes = [(1920, 1080), (1920, 1080), (2560, 1440), (0, 720)];
+
+        let fs_resolutions = collect_resolutions_for_mode(WindowMode::Fullscreen, monitor_modes);
+        assert_eq!(
+            fs_resolutions,
+            vec![
+                Resolution::Native,
+                Resolution::Custom {
+                    width: 1920,
+                    height: 1080,
+                },
+                Resolution::Custom {
+                    width: 2560,
+                    height: 1440,
+                },
+            ],
+            "Fullscreen must exclude unsupported STANDARD_RESOLUTIONS entries"
+        );
+
+        let windowed_resolutions =
+            collect_resolutions_for_mode(WindowMode::Windowed, monitor_modes);
+        for (w, h) in STANDARD_RESOLUTIONS {
+            assert!(
+                windowed_resolutions.contains(&Resolution::Custom {
+                    width: w,
+                    height: h,
+                }),
+                "Windowed must retain STANDARD_RESOLUTIONS entry {w}x{h}"
+            );
+        }
+        assert!(windowed_resolutions.contains(&Resolution::Custom {
+            width: 2560,
+            height: 1440,
+        }));
+
+        let borderless_resolutions =
+            collect_resolutions_for_mode(WindowMode::Borderless, monitor_modes);
+        assert_eq!(borderless_resolutions, vec![Resolution::Native]);
+
+        assert_eq!(
+            available_resolutions_for_mode(None, WindowMode::Fullscreen),
+            vec![Resolution::Native]
+        );
+        assert_eq!(
+            available_resolutions_for_mode(None, WindowMode::Borderless),
+            vec![Resolution::Native]
+        );
+        assert_eq!(
+            available_resolutions_for_mode(None, WindowMode::Windowed),
+            available_resolutions(None)
+        );
+    }
+
+    #[test]
+    fn fullscreen_switch_with_unsupported_custom_res_falls_back_to_native_not_borderless() {
+        use opencraft::settings::{load_with_warnings, Resolution, WindowMode};
+
+        let modes = [
+            VideoModeSpec {
+                width: 1920,
+                height: 1080,
+                refresh_rate_millihertz: 60_000,
+                bit_depth: 24,
+            },
+            VideoModeSpec {
+                width: 2560,
+                height: 1440,
+                refresh_rate_millihertz: 144_000,
+                bit_depth: 24,
+            },
+        ];
+
+        // Switching from Windowed with an unsupported STANDARD_RESOLUTIONS entry (1280x720)
+        // onto a monitor that supports exclusive modes must land in Fullscreen + Native, not Borderless.
+        let plan = plan_fullscreen_mode(
+            false,
+            Some((2560, 1440)),
+            &modes,
+            Resolution::Custom {
+                width: 1280,
+                height: 720,
+            },
+        );
+        assert_eq!(plan.mode, WindowMode::Fullscreen);
+        assert_eq!(plan.resolution, Resolution::Native);
+        assert_eq!(plan.video_mode_index, Some(1));
+        assert!(
+            plan.notice.is_some(),
+            "falling back from unsupported custom resolution to Native should emit a menu notice"
+        );
+
+        // Supported custom resolution keeps exact exclusive mode with no fallback notice.
+        let exact = plan_fullscreen_mode(
+            false,
+            Some((2560, 1440)),
+            &modes,
+            Resolution::Custom {
+                width: 1920,
+                height: 1080,
+            },
+        );
+        assert_eq!(exact.mode, WindowMode::Fullscreen);
+        assert_eq!(
+            exact.resolution,
+            Resolution::Custom {
+                width: 1920,
+                height: 1080,
+            }
+        );
+        assert_eq!(exact.video_mode_index, Some(0));
+        assert_eq!(exact.notice, None);
+
+        // Only Wayland or zero exclusive modes fall back to Borderless.
+        let wayland = plan_fullscreen_mode(true, Some((2560, 1440)), &modes, Resolution::Native);
+        assert_eq!(wayland.mode, WindowMode::Borderless);
+        assert_eq!(wayland.video_mode_index, None);
+        assert!(wayland.notice.is_some());
+
+        let no_modes = plan_fullscreen_mode(false, Some((2560, 1440)), &[], Resolution::Native);
+        assert_eq!(no_modes.mode, WindowMode::Borderless);
+        assert_eq!(no_modes.video_mode_index, None);
+        assert!(no_modes.notice.is_some());
+
+        // Interactive apply on GameApp updates settings cleanly without trapping in Borderless.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = isolated_settings_app(dir.path());
+        app.settings.window_mode = WindowMode::Windowed;
+        app.settings.fullscreen = false;
+        app.settings.resolution = Resolution::Custom {
+            width: 1280,
+            height: 720,
+        };
+
+        app.apply_window_mode_outcome(WindowModeOutcome {
+            mode: plan.mode,
+            resolution: plan.resolution,
+            notice: plan.notice,
+        });
+        app.finish_settings_edit(false);
+
+        assert_eq!(app.effective_window_mode, WindowMode::Fullscreen);
+        assert_eq!(app.settings.window_mode, WindowMode::Fullscreen);
+        assert!(app.settings.fullscreen);
+        assert_eq!(app.settings.resolution, Resolution::Native);
+        assert!(app.menu.message.is_some());
+
+        let (reloaded, warnings) = load_with_warnings(&app.settings_path);
+        assert!(warnings.is_empty());
+        assert_eq!(reloaded.window_mode, WindowMode::Fullscreen);
+        assert!(reloaded.fullscreen);
+        assert_eq!(reloaded.resolution, Resolution::Native);
     }
 }

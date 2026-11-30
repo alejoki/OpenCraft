@@ -1002,7 +1002,7 @@ impl PostProcessor {
         let scaled = targets.scaled_size();
         let surface = targets.surface_size();
         let plan = plan_post_passes(&cfg, scaled, surface);
-        let swapchain_is_srgb = ctx.config.format.is_srgb();
+        let swapchain_is_srgb = self.swapchain_format.is_srgb();
 
         let mut staging = vec![0u8; self.slot_stride as usize * MAX_POST_PASS_SLOTS];
         let mut slot_index = 0usize;
@@ -1594,8 +1594,8 @@ fn fsr1_easu_set(
     let len_y = max(abs(l_b - l_c), abs(l_c - l_t));
     let dir_y = l_b - l_t;
 
-    let gx = select(0.0, abs(dir_x) / len_x, len_x > 1e-5);
-    let gy = select(0.0, abs(dir_y) / len_y, len_y > 1e-5);
+    let gx = select(0.0, abs(dir_x) / max(len_x, 1e-5), len_x > 1e-5);
+    let gy = select(0.0, abs(dir_y) / max(len_y, 1e-5), len_y > 1e-5);
     let len_xy = clamp(0.5 * (gx + gy), 0.0, 1.0);
 
     *dir = *dir + vec2<f32>(dir_x, dir_y) * w;
@@ -2225,5 +2225,34 @@ mod tests {
         assert!(hdr_uniform.bloom_params[2] > 0.0);
         assert_eq!(hdr_uniform.grade_params[2], 0.25);
         assert_eq!(hdr_uniform.flags[0], 1.0);
+    }
+
+    #[test]
+    fn easu_guards_zero_gradient_division_and_encode_uses_graph_swapchain_format() {
+        assert!(
+            UPSCALE_EASU_WGSL.contains("abs(dir_x) / max(len_x, 1e-5)"),
+            "fsr1_easu_set must guard len_x denominator before dividing inside select"
+        );
+        assert!(
+            UPSCALE_EASU_WGSL.contains("abs(dir_y) / max(len_y, 1e-5)"),
+            "fsr1_easu_set must guard len_y denominator before dividing inside select"
+        );
+
+        let src = include_str!("post.rs");
+        let encode_body = src
+            .split("pub fn encode_post_passes(")
+            .nth(1)
+            .expect("post.rs must define encode_post_passes")
+            .split("pub const BLOOM_PREFILTER_WGSL")
+            .next()
+            .expect("encode_post_passes must precede shaders");
+        assert!(
+            encode_body.contains("self.swapchain_format.is_srgb()"),
+            "encode_post_passes must query self.swapchain_format.is_srgb()"
+        );
+        assert!(
+            !encode_body.contains("ctx.config.format.is_srgb()"),
+            "encode_post_passes must not use ctx.config.format.is_srgb()"
+        );
     }
 }
