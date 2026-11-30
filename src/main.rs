@@ -766,7 +766,7 @@ fn compose_menu_text(settings: &Settings, menu: &menu::SettingsMenu, pack_summar
             MenuRow::Vsync => format!("{}: {}", row.label(), on_off(settings.vsync)),
             MenuRow::Volume => format!("{}: {}%", row.label(), settings.volume),
             MenuRow::Packs => format!("{}: {pack_summary}", row.label()),
-            MenuRow::Close => row.label().to_string(),
+            _ => row.label().to_string(),
         };
         lines.push(line);
     }
@@ -2958,6 +2958,7 @@ impl GameApp {
                     self.audio.play(SoundSlot::UiClick, self.settings.volume);
                 }
             }
+            SettingsTarget::SubTab(_) => {}
             SettingsTarget::StepDown(row) => {
                 if button == MouseButton::Left {
                     self.apply_stepped_row_adjust(row, AdjustDirection::Down);
@@ -3021,6 +3022,7 @@ impl GameApp {
                             LifecycleIntent::Settings(SettingsIntent::Back),
                         );
                     }
+                    _ => {}
                 }
             }
         }
