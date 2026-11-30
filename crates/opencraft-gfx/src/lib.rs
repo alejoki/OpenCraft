@@ -23,6 +23,7 @@ pub mod mesh;
 pub mod model;
 pub mod pipeline;
 pub mod post;
+pub mod shadow;
 pub mod sky;
 pub mod texture;
 pub mod weather;
