@@ -5,8 +5,8 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 pub use opencraft_gfx::config::{
-    AntiAliasing, BloomQuality, GraphicsConfig, TextureFiltering, TonemapMode, UpscalingMode,
-    VignetteQuality, WeatherDetail,
+    AntiAliasing, BloomQuality, GraphicsConfig, ShadowQuality, TextureFiltering, TonemapMode,
+    UpscalingMode, VignetteQuality, VolumetricQuality, WaterReflections, WeatherDetail,
 };
 use winit::keyboard::KeyCode;
 
@@ -67,6 +67,14 @@ pub const GAMMA_MAX: f64 = 1.50;
 pub const GAMMA_STEP: f32 = 0.05;
 /// Default display gamma adjustment (`1.0`).
 pub const DEFAULT_GAMMA: f32 = 1.0;
+/// Inclusive lower bound for `shaders.shadow_distance` in blocks.
+pub const SHADOW_DISTANCE_MIN: i32 = 64;
+/// Inclusive upper bound for `shaders.shadow_distance` in blocks.
+pub const SHADOW_DISTANCE_MAX: i32 = 256;
+/// Menu adjustment granularity for `shaders.shadow_distance` in blocks.
+pub const SHADOW_DISTANCE_STEP: i32 = 16;
+/// Default shadow distance in blocks (`128`).
+pub const DEFAULT_SHADOW_DISTANCE: u16 = 128;
 /// Frame rate limit presets in FPS (`0` means Unlimited).
 pub const FRAME_LIMIT_PRESETS: [u32; 8] = [0, 30, 60, 90, 120, 144, 165, 240];
 /// Standard 16:9 display resolution presets.
@@ -129,6 +137,13 @@ struct PresetSpec {
     smooth_lighting: bool,
     fog_enabled: bool,
     weather_detail: WeatherDetail,
+    dynamic_sunlight: bool,
+    shadows: ShadowQuality,
+    shadow_distance: u16,
+    soft_shadows: bool,
+    contact_shadows: bool,
+    volumetric_sunlight: VolumetricQuality,
+    water_reflections: WaterReflections,
 }
 
 impl GraphicsPreset {
@@ -148,6 +163,13 @@ impl GraphicsPreset {
                 smooth_lighting: false,
                 fog_enabled: true,
                 weather_detail: WeatherDetail::Low,
+                dynamic_sunlight: false,
+                shadows: ShadowQuality::Off,
+                shadow_distance: 64,
+                soft_shadows: false,
+                contact_shadows: false,
+                volumetric_sunlight: VolumetricQuality::Off,
+                water_reflections: WaterReflections::Off,
             }),
             Self::Medium => Some(PresetSpec {
                 render_distance: 16,
@@ -163,6 +185,13 @@ impl GraphicsPreset {
                 smooth_lighting: true,
                 fog_enabled: true,
                 weather_detail: WeatherDetail::Normal,
+                dynamic_sunlight: true,
+                shadows: ShadowQuality::Low,
+                shadow_distance: 96,
+                soft_shadows: true,
+                contact_shadows: false,
+                volumetric_sunlight: VolumetricQuality::Off,
+                water_reflections: WaterReflections::Sky,
             }),
             Self::High => Some(PresetSpec {
                 render_distance: 24,
@@ -178,6 +207,13 @@ impl GraphicsPreset {
                 smooth_lighting: true,
                 fog_enabled: true,
                 weather_detail: WeatherDetail::Normal,
+                dynamic_sunlight: true,
+                shadows: ShadowQuality::High,
+                shadow_distance: 128,
+                soft_shadows: true,
+                contact_shadows: true,
+                volumetric_sunlight: VolumetricQuality::Medium,
+                water_reflections: WaterReflections::Ssr,
             }),
             Self::Ultra => Some(PresetSpec {
                 render_distance: 36,
@@ -193,6 +229,13 @@ impl GraphicsPreset {
                 smooth_lighting: true,
                 fog_enabled: true,
                 weather_detail: WeatherDetail::High,
+                dynamic_sunlight: true,
+                shadows: ShadowQuality::Ultra,
+                shadow_distance: 192,
+                soft_shadows: true,
+                contact_shadows: true,
+                volumetric_sunlight: VolumetricQuality::High,
+                water_reflections: WaterReflections::SsrHigh,
             }),
             Self::Custom => None,
         }
@@ -272,6 +315,13 @@ pub struct Settings {
     pub sharpness_pct: u8,
     pub gamma: f32,
     pub vignette: VignetteQuality,
+    pub dynamic_sunlight: bool,
+    pub shadows: ShadowQuality,
+    pub shadow_distance: u16,
+    pub soft_shadows: bool,
+    pub contact_shadows: bool,
+    pub volumetric_sunlight: VolumetricQuality,
+    pub water_reflections: WaterReflections,
 }
 
 impl Default for Settings {
@@ -301,6 +351,13 @@ impl Default for Settings {
             sharpness_pct: DEFAULT_SHARPNESS_PCT,
             gamma: DEFAULT_GAMMA,
             vignette: VignetteQuality::Off,
+            dynamic_sunlight: false,
+            shadows: ShadowQuality::Off,
+            shadow_distance: DEFAULT_SHADOW_DISTANCE,
+            soft_shadows: true,
+            contact_shadows: false,
+            volumetric_sunlight: VolumetricQuality::Off,
+            water_reflections: WaterReflections::Off,
         }
     }
 }
@@ -382,6 +439,13 @@ impl Settings {
             smooth_lighting: self.smooth_lighting,
             fog_enabled: self.fog_enabled,
             weather_detail: self.weather_detail,
+            dynamic_sunlight: self.dynamic_sunlight,
+            shadows: self.shadows,
+            shadow_distance: self.shadow_distance,
+            soft_shadows: self.soft_shadows,
+            contact_shadows: self.contact_shadows,
+            volumetric_sunlight: self.volumetric_sunlight,
+            water_reflections: self.water_reflections,
         }
         .clamped()
     }
@@ -401,6 +465,13 @@ impl Settings {
             smooth_lighting: self.smooth_lighting,
             fog_enabled: self.fog_enabled,
             weather_detail: self.weather_detail,
+            dynamic_sunlight: self.dynamic_sunlight,
+            shadows: self.shadows,
+            shadow_distance: self.shadow_distance,
+            soft_shadows: self.soft_shadows,
+            contact_shadows: self.contact_shadows,
+            volumetric_sunlight: self.volumetric_sunlight,
+            water_reflections: self.water_reflections,
         }
     }
 
@@ -425,6 +496,13 @@ impl Settings {
         self.smooth_lighting = spec.smooth_lighting;
         self.fog_enabled = spec.fog_enabled;
         self.weather_detail = spec.weather_detail;
+        self.dynamic_sunlight = spec.dynamic_sunlight;
+        self.shadows = spec.shadows;
+        self.shadow_distance = spec.shadow_distance;
+        self.soft_shadows = spec.soft_shadows;
+        self.contact_shadows = spec.contact_shadows;
+        self.volumetric_sunlight = spec.volumetric_sunlight;
+        self.water_reflections = spec.water_reflections;
     }
 
     /// Detect whether all preset-controlled fields match `Low`, `Medium`,
@@ -524,6 +602,22 @@ impl Settings {
             vignette: (self.vignette != defaults.vignette)
                 .then(|| enum_to_str(VIGNETTE_STRINGS, &self.vignette)),
         };
+        let shaders = ShadersToml {
+            dynamic_sunlight: (self.dynamic_sunlight != defaults.dynamic_sunlight)
+                .then_some(self.dynamic_sunlight),
+            shadows: (self.shadows != defaults.shadows)
+                .then(|| enum_to_str(SHADOW_QUALITY_STRINGS, &self.shadows)),
+            shadow_distance: (self.shadow_distance != defaults.shadow_distance)
+                .then_some(self.shadow_distance),
+            soft_shadows: (self.soft_shadows != defaults.soft_shadows)
+                .then_some(self.soft_shadows),
+            contact_shadows: (self.contact_shadows != defaults.contact_shadows)
+                .then_some(self.contact_shadows),
+            volumetric_sunlight: (self.volumetric_sunlight != defaults.volumetric_sunlight)
+                .then(|| enum_to_str(VOLUMETRIC_STRINGS, &self.volumetric_sunlight)),
+            water_reflections: (self.water_reflections != defaults.water_reflections)
+                .then(|| enum_to_str(WATER_REFLECTIONS_STRINGS, &self.water_reflections)),
+        };
 
         let mirror = SettingsToml {
             keybinds: KeybindsToml {
@@ -555,6 +649,7 @@ impl Settings {
             },
             graphics: (!graphics.is_empty()).then_some(graphics),
             post_processing: (!post_processing.is_empty()).then_some(post_processing),
+            shaders: (!shaders.is_empty()).then_some(shaders),
             packs: (!self.pack_stack.is_empty()).then(|| PacksToml {
                 stack: self.pack_stack.clone(),
             }),
@@ -608,6 +703,8 @@ struct SettingsToml {
     graphics: Option<GraphicsToml>,
     #[serde(skip_serializing_if = "Option::is_none")]
     post_processing: Option<PostProcessingToml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shaders: Option<ShadersToml>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packs: Option<PacksToml>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -701,6 +798,36 @@ impl PostProcessingToml {
     }
 }
 
+#[derive(serde::Serialize)]
+struct ShadersToml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dynamic_sunlight: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shadows: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shadow_distance: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    soft_shadows: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contact_shadows: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volumetric_sunlight: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    water_reflections: Option<&'static str>,
+}
+
+impl ShadersToml {
+    fn is_empty(&self) -> bool {
+        self.dynamic_sunlight.is_none()
+            && self.shadows.is_none()
+            && self.shadow_distance.is_none()
+            && self.soft_shadows.is_none()
+            && self.contact_shadows.is_none()
+            && self.volumetric_sunlight.is_none()
+            && self.water_reflections.is_none()
+    }
+}
+
 const WINDOW_MODE_STRINGS: &[(WindowMode, &str)] = &[
     (WindowMode::Windowed, "windowed"),
     (WindowMode::Borderless, "borderless"),
@@ -753,6 +880,28 @@ const VIGNETTE_STRINGS: &[(VignetteQuality, &str)] = &[
     (VignetteQuality::Off, "off"),
     (VignetteQuality::Low, "low"),
     (VignetteQuality::Medium, "medium"),
+];
+
+const SHADOW_QUALITY_STRINGS: &[(ShadowQuality, &str)] = &[
+    (ShadowQuality::Off, "off"),
+    (ShadowQuality::Low, "low"),
+    (ShadowQuality::Medium, "medium"),
+    (ShadowQuality::High, "high"),
+    (ShadowQuality::Ultra, "ultra"),
+];
+
+const VOLUMETRIC_STRINGS: &[(VolumetricQuality, &str)] = &[
+    (VolumetricQuality::Off, "off"),
+    (VolumetricQuality::Low, "low"),
+    (VolumetricQuality::Medium, "medium"),
+    (VolumetricQuality::High, "high"),
+];
+
+const WATER_REFLECTIONS_STRINGS: &[(WaterReflections, &str)] = &[
+    (WaterReflections::Off, "off"),
+    (WaterReflections::Sky, "sky"),
+    (WaterReflections::Ssr, "ssr"),
+    (WaterReflections::SsrHigh, "ssr_high"),
 ];
 
 fn enum_to_str<T: PartialEq>(table: &[(T, &'static str)], value: &T) -> &'static str {
@@ -931,6 +1080,16 @@ pub fn load_with_warnings(path: &Path) -> (Settings, Vec<SettingsWarning>) {
             None => warnings.push(SettingsWarning {
                 field: "post_processing".to_string(),
                 reason: format!("expected a table, found {}", post_value.type_str()),
+            }),
+        }
+    }
+
+    if let Some(shaders_value) = root.get("shaders") {
+        match shaders_value.as_table() {
+            Some(table) => load_shaders_section(table, &mut settings, &mut warnings),
+            None => warnings.push(SettingsWarning {
+                field: "shaders".to_string(),
+                reason: format!("expected a table, found {}", shaders_value.type_str()),
             }),
         }
     }
@@ -1217,6 +1376,68 @@ fn load_post_processing_section(
         VIGNETTE_STRINGS,
         settings.vignette,
         "post_processing.vignette",
+        warnings,
+    );
+}
+
+/// Extract optional `[shaders]` fields with per-field fallback.
+fn load_shaders_section(
+    table: &toml::value::Table,
+    settings: &mut Settings,
+    warnings: &mut Vec<SettingsWarning>,
+) {
+    settings.dynamic_sunlight = load_bool(
+        table,
+        "dynamic_sunlight",
+        settings.dynamic_sunlight,
+        "shaders.dynamic_sunlight",
+        warnings,
+    );
+    settings.shadows = load_enum(
+        table,
+        "shadows",
+        SHADOW_QUALITY_STRINGS,
+        settings.shadows,
+        "shaders.shadows",
+        warnings,
+    );
+    settings.shadow_distance = load_clamped_i32(
+        table,
+        "shadow_distance",
+        SHADOW_DISTANCE_MIN,
+        SHADOW_DISTANCE_MAX,
+        i32::from(settings.shadow_distance),
+        "shaders.shadow_distance",
+        warnings,
+    ) as u16;
+    settings.soft_shadows = load_bool(
+        table,
+        "soft_shadows",
+        settings.soft_shadows,
+        "shaders.soft_shadows",
+        warnings,
+    );
+    settings.contact_shadows = load_bool(
+        table,
+        "contact_shadows",
+        settings.contact_shadows,
+        "shaders.contact_shadows",
+        warnings,
+    );
+    settings.volumetric_sunlight = load_enum(
+        table,
+        "volumetric_sunlight",
+        VOLUMETRIC_STRINGS,
+        settings.volumetric_sunlight,
+        "shaders.volumetric_sunlight",
+        warnings,
+    );
+    settings.water_reflections = load_enum(
+        table,
+        "water_reflections",
+        WATER_REFLECTIONS_STRINGS,
+        settings.water_reflections,
+        "shaders.water_reflections",
         warnings,
     );
 }
@@ -2366,6 +2587,7 @@ jump_or_up = "KeyW"
             sharpness_pct: 45,
             gamma: 1.25,
             vignette: VignetteQuality::Medium,
+            ..Settings::default()
         };
         original.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -2687,6 +2909,13 @@ vignette = "extreme"
         assert!(!settings.smooth_lighting);
         assert!(settings.fog_enabled);
         assert_eq!(settings.weather_detail, WeatherDetail::Low);
+        assert!(!settings.dynamic_sunlight);
+        assert_eq!(settings.shadows, ShadowQuality::Off);
+        assert_eq!(settings.shadow_distance, 64);
+        assert!(!settings.soft_shadows);
+        assert!(!settings.contact_shadows);
+        assert_eq!(settings.volumetric_sunlight, VolumetricQuality::Off);
+        assert_eq!(settings.water_reflections, WaterReflections::Off);
         assert_eq!(settings.detected_preset(), GraphicsPreset::Low);
 
         settings.apply_preset(GraphicsPreset::Medium);
@@ -2703,6 +2932,13 @@ vignette = "extreme"
         assert!(settings.smooth_lighting);
         assert!(settings.fog_enabled);
         assert_eq!(settings.weather_detail, WeatherDetail::Normal);
+        assert!(settings.dynamic_sunlight);
+        assert_eq!(settings.shadows, ShadowQuality::Low);
+        assert_eq!(settings.shadow_distance, 96);
+        assert!(settings.soft_shadows);
+        assert!(!settings.contact_shadows);
+        assert_eq!(settings.volumetric_sunlight, VolumetricQuality::Off);
+        assert_eq!(settings.water_reflections, WaterReflections::Sky);
         assert_eq!(settings.detected_preset(), GraphicsPreset::Medium);
 
         settings.apply_preset(GraphicsPreset::High);
@@ -2719,6 +2955,13 @@ vignette = "extreme"
         assert!(settings.smooth_lighting);
         assert!(settings.fog_enabled);
         assert_eq!(settings.weather_detail, WeatherDetail::Normal);
+        assert!(settings.dynamic_sunlight);
+        assert_eq!(settings.shadows, ShadowQuality::High);
+        assert_eq!(settings.shadow_distance, 128);
+        assert!(settings.soft_shadows);
+        assert!(settings.contact_shadows);
+        assert_eq!(settings.volumetric_sunlight, VolumetricQuality::Medium);
+        assert_eq!(settings.water_reflections, WaterReflections::Ssr);
         assert_eq!(settings.detected_preset(), GraphicsPreset::High);
 
         settings.apply_preset(GraphicsPreset::Ultra);
@@ -2735,6 +2978,13 @@ vignette = "extreme"
         assert!(settings.smooth_lighting);
         assert!(settings.fog_enabled);
         assert_eq!(settings.weather_detail, WeatherDetail::High);
+        assert!(settings.dynamic_sunlight);
+        assert_eq!(settings.shadows, ShadowQuality::Ultra);
+        assert_eq!(settings.shadow_distance, 192);
+        assert!(settings.soft_shadows);
+        assert!(settings.contact_shadows);
+        assert_eq!(settings.volumetric_sunlight, VolumetricQuality::High);
+        assert_eq!(settings.water_reflections, WaterReflections::SsrHigh);
         assert_eq!(settings.detected_preset(), GraphicsPreset::Ultra);
 
         // Untouched display & player preferences stay intact.
@@ -2806,6 +3056,7 @@ vignette = "extreme"
                 smooth_lighting: false,
                 fog_enabled: false,
                 weather_detail: WeatherDetail::High,
+                ..GraphicsConfig::default()
             }
         );
 
@@ -2886,7 +3137,7 @@ vignette = "extreme"
         preset.window_mode = WindowMode::Borderless;
         assert_eq!(preset.detected_preset(), GraphicsPreset::High);
 
-        let mutations: [fn(&mut Settings); 13] = [
+        let mutations: [fn(&mut Settings); 20] = [
             |s| s.render_distance = 12,
             |s| s.render_scale_pct = 90,
             |s| s.upscaling = UpscalingMode::Bilinear,
@@ -2900,6 +3151,13 @@ vignette = "extreme"
             |s| s.smooth_lighting = false,
             |s| s.fog_enabled = false,
             |s| s.weather_detail = WeatherDetail::Off,
+            |s| s.dynamic_sunlight = false,
+            |s| s.shadows = ShadowQuality::Low,
+            |s| s.shadow_distance = 160,
+            |s| s.soft_shadows = false,
+            |s| s.contact_shadows = false,
+            |s| s.volumetric_sunlight = VolumetricQuality::Off,
+            |s| s.water_reflections = WaterReflections::Off,
         ];
         for (idx, mutate) in mutations.into_iter().enumerate() {
             let mut mutated = preset.clone();
@@ -2910,5 +3168,55 @@ vignette = "extreme"
                 "mutation {idx} should detect Custom"
             );
         }
+    }
+
+    #[test]
+    fn shaders_section_omits_defaults_round_trips_and_warns_per_field() {
+        let dir = tempdir().unwrap();
+
+        let default_path = dir.path().join("default_shaders.toml");
+        Settings::default().save(&default_path).unwrap();
+        let default_toml = fs::read_to_string(&default_path).unwrap();
+        assert!(!default_toml.contains("[shaders]"), "{default_toml}");
+
+        let custom = Settings {
+            dynamic_sunlight: true,
+            shadows: ShadowQuality::High,
+            shadow_distance: 192,
+            soft_shadows: false,
+            contact_shadows: true,
+            volumetric_sunlight: VolumetricQuality::Medium,
+            water_reflections: WaterReflections::SsrHigh,
+            ..Settings::default()
+        };
+        let custom_path = dir.path().join("custom_shaders.toml");
+        custom.save(&custom_path).unwrap();
+        let custom_toml = fs::read_to_string(&custom_path).unwrap();
+        assert!(custom_toml.contains("[shaders]"), "{custom_toml}");
+
+        let (loaded, warnings) = load_with_warnings(&custom_path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(loaded, custom);
+
+        let bad_path = write_settings_file(
+            &dir,
+            "[shaders]\ndynamic_sunlight = \"yes\"\nshadows = \"raytraced\"\nshadow_distance = 999\nsoft_shadows = 123\ncontact_shadows = true\nvolumetric_sunlight = \"ultra\"\nwater_reflections = \"planar\"\n",
+        );
+        let (fallback, bad_warnings) = load_with_warnings(&bad_path);
+        assert!(!fallback.dynamic_sunlight);
+        assert_eq!(fallback.shadows, ShadowQuality::Off);
+        assert_eq!(fallback.shadow_distance, SHADOW_DISTANCE_MAX as u16);
+        assert!(fallback.soft_shadows);
+        assert!(fallback.contact_shadows);
+        assert_eq!(fallback.volumetric_sunlight, VolumetricQuality::Off);
+        assert_eq!(fallback.water_reflections, WaterReflections::Off);
+
+        let fields = warning_fields(&bad_warnings);
+        assert!(fields.contains(&"shaders.dynamic_sunlight"));
+        assert!(fields.contains(&"shaders.shadows"));
+        assert!(fields.contains(&"shaders.shadow_distance"));
+        assert!(fields.contains(&"shaders.soft_shadows"));
+        assert!(fields.contains(&"shaders.volumetric_sunlight"));
+        assert!(fields.contains(&"shaders.water_reflections"));
     }
 }
