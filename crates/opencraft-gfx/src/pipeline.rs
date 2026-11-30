@@ -6,8 +6,9 @@ use crate::buffer::{ChunkRenderStore, QUAD_VERTICES};
 use crate::config::{pack_world_flags, GraphicsConfig, ReconfigScope, TextureFiltering};
 use crate::context::{RenderContext, DEPTH_FORMAT};
 use crate::mesh::quad::PackedQuad;
-use crate::model::{create_model_pipeline_for, ModelVertex};
+use crate::model::ModelVertex;
 use crate::post::{PostProcessor, SceneTargets};
+use crate::shadow::ShadowStage;
 use crate::sky::{self, SkyGeometry, SkyUniform};
 use crate::texture::TextureArraySpec;
 use crate::weather::{self, Precipitation};
@@ -246,11 +247,30 @@ struct ChunkUniform {
     origin: vec4<f32>,
 };
 
+struct LightingShadowUniform {
+    cascade_vp_0: mat4x4<f32>,
+    cascade_vp_1: mat4x4<f32>,
+    cascade_vp_2: mat4x4<f32>,
+    cascade_splits: vec4<f32>,
+    light_dir_strength: vec4<f32>,
+    sun_color_ambient_floor: vec4<f32>,
+    sky_ambient_flags: vec4<f32>,
+    shadow_params: vec4<f32>,
+    camera_inv_view_proj: mat4x4<f32>,
+    water_params: vec4<f32>,
+    volumetric_params: vec4<f32>,
+    screen_params: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 @group(0) @binding(1) var block_tex: texture_2d_array<f32>;
 @group(0) @binding(2) var block_sampler: sampler;
 
 @group(1) @binding(0) var<uniform> chunk: ChunkUniform;
+
+@group(2) @binding(0) var<uniform> lighting: LightingShadowUniform;
+@group(2) @binding(1) var shadow_map: texture_depth_2d_array;
+@group(2) @binding(2) var shadow_sampler: sampler_comparison;
 
 struct VertexOutput {
     @builtin(position) clip_pos: vec4<f32>,
@@ -258,7 +278,96 @@ struct VertexOutput {
     @location(1) @interpolate(flat) tex_layer: u32,
     @location(2) light: f32,
     @location(3) cam_dist: f32,
+    @location(4) world_pos: vec3<f32>,
+    @location(5) world_normal: vec3<f32>,
+    @location(6) ao_sky: vec2<f32>,
+    @location(7) is_cross_f: f32,
 };
+
+fn poisson_offset(i: i32) -> vec2<f32> {
+    switch i {
+        case 0: { return vec2<f32>(-0.94201624, -0.39906216); }
+        case 1: { return vec2<f32>(0.94558609, -0.76890725); }
+        case 2: { return vec2<f32>(-0.094184101, -0.92938870); }
+        case 3: { return vec2<f32>(0.34495938, 0.29387760); }
+        case 4: { return vec2<f32>(-0.91588581, 0.45771432); }
+        case 5: { return vec2<f32>(-0.81544232, -0.87912464); }
+        case 6: { return vec2<f32>(-0.38277543, 0.27676845); }
+        case 7: { return vec2<f32>(0.97484398, 0.75648379); }
+        case 8: { return vec2<f32>(0.44323325, -0.97511554); }
+        case 9: { return vec2<f32>(0.53742981, -0.47373420); }
+        case 10: { return vec2<f32>(-0.26496911, -0.41893023); }
+        case 11: { return vec2<f32>(0.79197514, 0.19090188); }
+        case 12: { return vec2<f32>(-0.24188840, 0.99706507); }
+        case 13: { return vec2<f32>(-0.81409955, 0.91437590); }
+        case 14: { return vec2<f32>(0.19984126, 0.78641367); }
+        default: { return vec2<f32>(0.14383161, -0.14100790); }
+    }
+}
+
+fn sample_cascade_pcf(world_pos: vec3<f32>, normal: vec3<f32>, cascade_idx: i32, soft: bool, taps: i32, rot_angle: f32) -> f32 {
+    var vp = lighting.cascade_vp_0;
+    var scale_mul = 1.0;
+    if cascade_idx == 1 {
+        vp = lighting.cascade_vp_1;
+        scale_mul = 2.0;
+    } else if cascade_idx == 2 {
+        vp = lighting.cascade_vp_2;
+        scale_mul = 4.0;
+    }
+    let biased_pos = world_pos + normal * (lighting.shadow_params.y * scale_mul);
+    let sc = vp * vec4<f32>(biased_pos, 1.0);
+    let ndc = sc.xyz / max(sc.w, 1e-5);
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || ndc.z <= 0.0 || ndc.z >= 1.0 {
+        return 1.0;
+    }
+    let cmp_z = clamp(ndc.z - lighting.shadow_params.z * scale_mul, 0.0, 1.0);
+    if !soft || taps <= 1 {
+        return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, cascade_idx, cmp_z);
+    }
+    let s = sin(rot_angle);
+    let c = cos(rot_angle);
+    let spread = lighting.shadow_params.x * 1.65;
+    var sum = 0.0;
+    let count = min(taps, 16);
+    for (var i = 0; i < count; i = i + 1) {
+        let off = poisson_offset(i);
+        let rot = vec2<f32>(off.x * c - off.y * s, off.x * s + off.y * c);
+        sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + rot * spread, cascade_idx, cmp_z);
+    }
+    return sum / f32(count);
+}
+
+fn eval_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, cam_dist: f32, pixel_xy: vec2<f32>, soft: bool, taps: i32) -> f32 {
+    let max_dist = lighting.cascade_splits.w;
+    if cam_dist >= max_dist {
+        return 1.0;
+    }
+    let angle = fract(sin(dot(pixel_xy, vec2<f32>(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+    var cascade_idx = 0;
+    var split_end = lighting.cascade_splits.x;
+    if cam_dist > lighting.cascade_splits.y && lighting.cascade_splits.z > lighting.cascade_splits.y + 0.5 {
+        cascade_idx = 2;
+        split_end = lighting.cascade_splits.z;
+    } else if cam_dist > lighting.cascade_splits.x && lighting.cascade_splits.y > lighting.cascade_splits.x + 0.5 {
+        cascade_idx = 1;
+        split_end = lighting.cascade_splits.y;
+    }
+    var vis = sample_cascade_pcf(world_pos, normal, cascade_idx, soft, taps, angle);
+    if cascade_idx < 2 {
+        let blend_start = split_end * 0.85;
+        let next_exists = (cascade_idx == 0 && lighting.cascade_splits.y > lighting.cascade_splits.x + 0.5)
+            || (cascade_idx == 1 && lighting.cascade_splits.z > lighting.cascade_splits.y + 0.5);
+        if next_exists && cam_dist > blend_start {
+            let next_vis = sample_cascade_pcf(world_pos, normal, cascade_idx + 1, soft, taps, angle);
+            let t = clamp((cam_dist - blend_start) / max(split_end - blend_start, 0.01), 0.0, 1.0);
+            vis = mix(vis, next_vis, t);
+        }
+    }
+    let edge_fade = smoothstep(max_dist * 0.85, max_dist, cam_dist);
+    return mix(vis, 1.0, edge_fade);
+}
 
 fn face_normal(face_dir: u32) -> vec3<f32> {
     switch face_dir {
@@ -385,6 +494,10 @@ fn vs_main(
             out.tex_layer = 0u;
             out.light = 0.0;
             out.cam_dist = 0.0;
+            out.world_pos = vec3<f32>(0.0);
+            out.world_normal = vec3<f32>(0.0, 1.0, 0.0);
+            out.ao_sky = vec2<f32>(1.0, 0.0);
+            out.is_cross_f = 0.0;
             return out;
         }
     }
@@ -417,6 +530,10 @@ fn vs_main(
     let sun_factor = select(face_sun_factor(face_dir), 1.0, is_cross);
     out.light = sun_factor * ao_factor * light_factor * day_factor;
     out.cam_dist = distance(world_pos, camera.camera_pos.xyz);
+    out.world_pos = world_pos;
+    out.world_normal = select(face_normal(face_dir), vec3<f32>(0.0, 1.0, 0.0), is_cross);
+    out.ao_sky = vec2<f32>(ao_factor, light_factor);
+    out.is_cross_f = select(0.0, 1.0, is_cross);
     return out;
 }
 
@@ -428,7 +545,43 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if tex_color.a < 0.5 {
         discard;
     }
-    let lit_rgb = tex_color.rgb * in.light;
+
+    let flags = u32(max(lighting.sky_ambient_flags.w, 0.0) + 0.5);
+    let dyn_sun = (flags & 1u) != 0u;
+    let shadows_on = (flags & 2u) != 0u;
+    let soft_on = (flags & 4u) != 0u;
+
+    var lit_rgb = tex_color.rgb * in.light;
+    if dyn_sun || shadows_on {
+        let n = normalize(in.world_normal);
+        var shadow_vis = 1.0;
+        if shadows_on {
+            let taps = i32(lighting.shadow_params.w + 0.5);
+            shadow_vis = eval_csm_shadow(in.world_pos, n, in.cam_dist, in.clip_pos.xy, soft_on, taps);
+        }
+
+        if dyn_sun {
+            let l_dir = normalize(lighting.light_dir_strength.xyz);
+            let l_str = lighting.light_dir_strength.w;
+            let sky_light = in.ao_sky.y;
+            let ao = in.ao_sky.x;
+            let sky_exp = smoothstep(0.10, 0.85, sky_light);
+
+            var ndotl = max(dot(n, l_dir), 0.0);
+            if in.is_cross_f > 0.5 {
+                let v_dir = normalize(camera.camera_pos.xyz - in.world_pos);
+                let backlit = pow(clamp(dot(-v_dir, l_dir), 0.0, 1.0), 3.0) * 0.45;
+                ndotl = max(0.55, ndotl) + backlit;
+            }
+            let direct = lighting.sun_color_ambient_floor.rgb * (ndotl * l_str * shadow_vis * sky_exp);
+            let hemi = 0.72 + 0.28 * n.y;
+            let amb = lighting.sky_ambient_flags.rgb * (hemi * ao * max(sky_light, 0.06) * lighting.sun_color_ambient_floor.w);
+            lit_rgb = tex_color.rgb * (direct + amb);
+        } else {
+            lit_rgb = lit_rgb * mix(0.42, 1.0, shadow_vis);
+        }
+    }
+
     let fog_start = camera.fog_start_end.x;
     let fog_end = camera.fog_start_end.y;
     let fog_t = clamp((in.cam_dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0);
@@ -464,13 +617,38 @@ struct ChunkUniform {
     origin: vec4<f32>,
 };
 
+struct LightingShadowUniform {
+    cascade_vp_0: mat4x4<f32>,
+    cascade_vp_1: mat4x4<f32>,
+    cascade_vp_2: mat4x4<f32>,
+    cascade_splits: vec4<f32>,
+    light_dir_strength: vec4<f32>,
+    sun_color_ambient_floor: vec4<f32>,
+    sky_ambient_flags: vec4<f32>,
+    shadow_params: vec4<f32>,
+    camera_inv_view_proj: mat4x4<f32>,
+    water_params: vec4<f32>,
+    volumetric_params: vec4<f32>,
+    screen_params: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 @group(1) @binding(0) var<uniform> chunk: ChunkUniform;
+
+@group(2) @binding(0) var<uniform> lighting: LightingShadowUniform;
+@group(2) @binding(1) var shadow_map: texture_depth_2d_array;
+@group(2) @binding(2) var shadow_sampler: sampler_comparison;
+@group(2) @binding(3) var opaque_color_tex: texture_2d<f32>;
+@group(2) @binding(4) var opaque_depth_tex: texture_2d<f32>;
+@group(2) @binding(5) var linear_clamp_sampler: sampler;
 
 struct VertexOutput {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) light: f32,
     @location(1) cam_dist: f32,
+    @location(2) world_pos: vec3<f32>,
+    @location(3) world_normal: vec3<f32>,
+    @location(4) sky_light: f32,
 };
 
 fn face_normal(face_dir: u32) -> vec3<f32> {
@@ -493,6 +671,64 @@ fn face_sun_factor(face_dir: u32) -> f32 {
     }
 }
 
+fn water_wave_height(p: vec2<f32>, t: f32) -> f32 {
+    let w1 = sin(p.x * 1.4 + p.y * 0.9 + t * 2.1) * 0.040;
+    let w2 = cos(p.x * 2.7 - p.y * 2.3 + t * 2.9) * 0.024;
+    let w3 = sin(p.x * 5.3 + p.y * 4.8 - t * 3.7) * 0.012;
+    let w4 = cos(p.x * 9.7 - p.y * 8.4 + t * 4.6) * 0.006;
+    return w1 + w2 + w3 + w4;
+}
+
+fn water_wave_normal(base_n: vec3<f32>, world_pos: vec3<f32>, t: f32) -> vec3<f32> {
+    if abs(base_n.y) < 0.5 {
+        return base_n;
+    }
+    let eps = 0.06;
+    let h0 = water_wave_height(world_pos.xz, t);
+    let hx = water_wave_height(world_pos.xz + vec2<f32>(eps, 0.0), t);
+    let hz = water_wave_height(world_pos.xz + vec2<f32>(0.0, eps), t);
+    return normalize(vec3<f32>(h0 - hx, eps, h0 - hz));
+}
+
+fn sample_water_shadow(world_pos: vec3<f32>, cam_dist: f32) -> f32 {
+    let max_dist = lighting.cascade_splits.w;
+    if cam_dist >= max_dist {
+        return 1.0;
+    }
+    var vp = lighting.cascade_vp_0;
+    var c_idx = 0;
+    var scale_mul = 1.0;
+    if cam_dist > lighting.cascade_splits.y && lighting.cascade_splits.z > lighting.cascade_splits.y + 0.5 {
+        vp = lighting.cascade_vp_2;
+        c_idx = 2;
+        scale_mul = 4.0;
+    } else if cam_dist > lighting.cascade_splits.x && lighting.cascade_splits.y > lighting.cascade_splits.x + 0.5 {
+        vp = lighting.cascade_vp_1;
+        c_idx = 1;
+        scale_mul = 2.0;
+    }
+    let sc = vp * vec4<f32>(world_pos + vec3<f32>(0.0, 0.05 * scale_mul, 0.0), 1.0);
+    let ndc = sc.xyz / max(sc.w, 1e-5);
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || ndc.z <= 0.0 || ndc.z >= 1.0 {
+        return 1.0;
+    }
+    let cmp_z = clamp(ndc.z - lighting.shadow_params.z * scale_mul, 0.0, 1.0);
+    let vis = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, c_idx, cmp_z);
+    return mix(vis, 1.0, smoothstep(max_dist * 0.85, max_dist, cam_dist));
+}
+
+fn sky_reflection_color(refl_dir: vec3<f32>, l_dir: vec3<f32>, l_str: f32) -> vec3<f32> {
+    let up_t = clamp(refl_dir.y, 0.0, 1.0);
+    let horizon = camera.fog_color.rgb;
+    let zenith = mix(horizon * 0.65, vec3<f32>(0.18, 0.42, 0.86) * max(lighting.sun_color_ambient_floor.w, 0.25), 0.65);
+    var sky = mix(horizon, zenith, pow(up_t, 0.55));
+    let sun_dot = max(dot(normalize(refl_dir), l_dir), 0.0);
+    let sun_glow = pow(sun_dot, 160.0) * 1.4 + pow(sun_dot, 16.0) * 0.16;
+    sky = sky + lighting.sun_color_ambient_floor.rgb * (sun_glow * l_str);
+    return sky;
+}
+
 @vertex
 fn vs_main(
     @builtin(vertex_index) vid: u32,
@@ -508,7 +744,7 @@ fn vs_main(
     let qh = f32(((w0 >> 20u) & 31u) + 1u);
     let face_dir = (w0 >> 25u) & 7u;
 
-    // `w1`'s low byte is the placeholder tex layer; water never reads it.
+    // `w1`'s low byte is the placeholder layer; water never reads it.
     let ao_packed = (w1 >> 8u) & 255u;
     let light_packed = (w1 >> 16u) & 0xFFFFu;
 
@@ -570,6 +806,9 @@ fn vs_main(
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 0.0);
         out.light = 0.0;
         out.cam_dist = 0.0;
+        out.world_pos = vec3<f32>(0.0);
+        out.world_normal = vec3<f32>(0.0, 1.0, 0.0);
+        out.sky_light = 0.0;
         return out;
     }
 
@@ -596,23 +835,133 @@ fn vs_main(
     out.clip_pos = camera.view_proj * vec4<f32>(world_pos, 1.0);
     out.light = face_sun_factor(face_dir) * ao_factor * light_factor * day_factor;
     out.cam_dist = distance(world_pos, camera.camera_pos.xyz);
+    out.world_pos = world_pos;
+    out.world_normal = normal;
+    out.sky_light = light_factor;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    // Procedural deep-blue water, no texture sample (MEM230/MEM232). The
-    // `light` term already includes the day factor from the vertex stage.
-    let base = vec4<f32>(0.15, 0.35, 0.70, 0.65);
-    let water_rgb = base.rgb * in.light;
+    let flags = u32(max(lighting.sky_ambient_flags.w, 0.0) + 0.5);
+    let dyn_sun = (flags & 1u) != 0u;
+    let shadows_on = (flags & 2u) != 0u;
+    let refl_on = (flags & 128u) != 0u;
+    let ssr_on = (flags & 256u) != 0u;
+
     let fog_start = camera.fog_start_end.x;
     let fog_end = camera.fog_start_end.y;
     let fog_t = clamp((in.cam_dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0);
     let fog = fog_t * fog_t;
+
+    if !refl_on && !dyn_sun && !shadows_on {
+        // Procedural deep-blue water (MEM230/MEM232).
+        let base = vec4<f32>(0.15, 0.35, 0.70, 0.65);
+        let water_rgb = base.rgb * in.light;
+        let final_rgb = mix(water_rgb, camera.fog_color.rgb, fog);
+        let final_alpha = base.a * (1.0 - fog);
+        return vec4<f32>(final_rgb, final_alpha);
+    }
+
+    var shadow_vis = 1.0;
+    if shadows_on {
+        shadow_vis = sample_water_shadow(in.world_pos, in.cam_dist);
+    }
+
+    if !refl_on {
+        let base = vec4<f32>(0.15, 0.35, 0.70, 0.65);
+        let water_rgb = base.rgb * in.light * mix(0.45, 1.0, shadow_vis);
+        let final_rgb = mix(water_rgb, camera.fog_color.rgb, fog);
+        let final_alpha = base.a * (1.0 - fog);
+        return vec4<f32>(final_rgb, final_alpha);
+    }
+
+    let full_dims = vec2<i32>(i32(lighting.screen_params.x), i32(lighting.screen_params.y));
+    let pixel_coord = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
+    let bg_depth = textureLoad(opaque_depth_tex, pixel_coord, 0).r;
+    let pixel_uv = in.clip_pos.xy * lighting.screen_params.zw;
+    let bg_ndc = vec3<f32>(pixel_uv.x * 2.0 - 1.0, 1.0 - pixel_uv.y * 2.0, min(bg_depth, 0.99995));
+    let bg_h = lighting.camera_inv_view_proj * vec4<f32>(bg_ndc, 1.0);
+    let bg_world = bg_h.xyz / bg_h.w;
+    let thickness = clamp(distance(bg_world, camera.camera_pos.xyz) - in.cam_dist, 0.0, 24.0);
+
+    let wave_n = water_wave_normal(normalize(in.world_normal), in.world_pos, lighting.water_params.x);
+    let view_dir = normalize(camera.camera_pos.xyz - in.world_pos);
+    let refl_dir = reflect(-view_dir, wave_n);
+    let l_dir = normalize(lighting.light_dir_strength.xyz);
+    let l_str = lighting.light_dir_strength.w;
+    let sky_exp = smoothstep(0.10, 0.85, in.sky_light);
+
+    let shallow_col = vec3<f32>(0.10, 0.44, 0.56);
+    let deep_col = vec3<f32>(0.02, 0.12, 0.28);
+    let depth_t = 1.0 - exp(-thickness * 0.26);
+    let body_base = mix(shallow_col, deep_col, depth_t);
+    let body_lit = body_base * (lighting.sky_ambient_flags.rgb * lighting.sun_color_ambient_floor.w + lighting.sun_color_ambient_floor.rgb * (max(dot(wave_n, l_dir), 0.0) * l_str * shadow_vis * sky_exp * 0.55));
+
+    var refl_rgb = sky_reflection_color(refl_dir, l_dir, l_str * sky_exp);
+    if ssr_on && refl_dir.y > -0.35 && in.cam_dist < 180.0 {
+        let steps = max(i32(lighting.water_params.w + 0.5), 16);
+        let step_world = select(0.95, 0.55, steps > 32);
+        var prev_pos = in.world_pos;
+        var hit_uv = vec2<f32>(-1.0, -1.0);
+        var hit_found = false;
+        for (var i = 1; i <= steps; i = i + 1) {
+            let march_pos = in.world_pos + refl_dir * (f32(i) * step_world + 0.15);
+            let sc = camera.view_proj * vec4<f32>(march_pos, 1.0);
+            if sc.w <= 0.01 {
+                break;
+            }
+            let s_ndc = sc.xyz / sc.w;
+            let s_uv = vec2<f32>(s_ndc.x * 0.5 + 0.5, 0.5 - s_ndc.y * 0.5);
+            if s_uv.x < 0.0 || s_uv.x >= 1.0 || s_uv.y < 0.0 || s_uv.y >= 1.0 || s_ndc.z <= 0.0 || s_ndc.z >= 1.0 {
+                break;
+            }
+            let s_coord = clamp(vec2<i32>(s_uv * lighting.screen_params.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
+            let scene_z = textureLoad(opaque_depth_tex, s_coord, 0).r;
+            if scene_z < 0.99995 && s_ndc.z > scene_z && (s_ndc.z - scene_z) < 0.025 {
+                var lo = prev_pos;
+                var hi = march_pos;
+                if steps > 32 {
+                    for (var b = 0; b < 4; b = b + 1) {
+                        let mid = (lo + hi) * 0.5;
+                        let mc = camera.view_proj * vec4<f32>(mid, 1.0);
+                        let m_ndc = mc.xyz / max(mc.w, 1e-4);
+                        let m_uv = vec2<f32>(m_ndc.x * 0.5 + 0.5, 0.5 - m_ndc.y * 0.5);
+                        let m_coord = clamp(vec2<i32>(m_uv * lighting.screen_params.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
+                        let m_z = textureLoad(opaque_depth_tex, m_coord, 0).r;
+                        if m_ndc.z > m_z {
+                            hi = mid;
+                            hit_uv = m_uv;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                } else {
+                    hit_uv = s_uv;
+                }
+                hit_found = true;
+                break;
+            }
+            prev_pos = march_pos;
+        }
+        if hit_found && hit_uv.x >= 0.0 && hit_uv.x <= 1.0 && hit_uv.y >= 0.0 && hit_uv.y <= 1.0 {
+            let edge = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
+            let edge_fade = smoothstep(0.0, 0.14, edge);
+            let ssr_sample = textureSampleLevel(opaque_color_tex, linear_clamp_sampler, hit_uv, 0.0).rgb;
+            refl_rgb = mix(refl_rgb, ssr_sample, edge_fade * 0.88);
+        }
+    }
+
+    let ndotv = max(dot(wave_n, view_dir), 0.0);
+    let fresnel = 0.03 + 0.97 * pow(1.0 - ndotv, 5.0);
+    let h_dir = normalize(l_dir + view_dir);
+    let ndoth = max(dot(wave_n, h_dir), 0.0);
+    let spec = pow(ndoth, 180.0) * 1.45 * shadow_vis * l_str * sky_exp;
+
+    let water_rgb = mix(body_lit, refl_rgb, clamp(fresnel * 1.15, 0.04, 0.95)) + lighting.sun_color_ambient_floor.rgb * spec;
+    let water_alpha = clamp(mix(0.42, 0.88, depth_t) + fresnel * 0.30, 0.42, 0.94);
     let final_rgb = mix(water_rgb, camera.fog_color.rgb, fog);
-    // Fade the translucent surface out with distance too, so far water cannot
-    // sit as a fixed 65%-opaque sheet over the fogged horizon.
-    let final_alpha = base.a * (1.0 - fog);
+    let final_alpha = water_alpha * (1.0 - fog);
     return vec4<f32>(final_rgb, final_alpha);
 }
 "#;
@@ -637,11 +986,30 @@ struct ChunkUniform {
     origin: vec4<f32>,
 };
 
+struct LightingShadowUniform {
+    cascade_vp_0: mat4x4<f32>,
+    cascade_vp_1: mat4x4<f32>,
+    cascade_vp_2: mat4x4<f32>,
+    cascade_splits: vec4<f32>,
+    light_dir_strength: vec4<f32>,
+    sun_color_ambient_floor: vec4<f32>,
+    sky_ambient_flags: vec4<f32>,
+    shadow_params: vec4<f32>,
+    camera_inv_view_proj: mat4x4<f32>,
+    water_params: vec4<f32>,
+    volumetric_params: vec4<f32>,
+    screen_params: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 @group(0) @binding(1) var block_tex: texture_2d_array<f32>;
 @group(0) @binding(2) var block_sampler: sampler;
 
 @group(1) @binding(0) var<uniform> chunk: ChunkUniform;
+
+@group(2) @binding(0) var<uniform> lighting: LightingShadowUniform;
+@group(2) @binding(1) var shadow_map: texture_depth_2d_array;
+@group(2) @binding(2) var shadow_sampler: sampler_comparison;
 
 struct VertexOutput {
     @builtin(position) clip_pos: vec4<f32>,
@@ -649,7 +1017,96 @@ struct VertexOutput {
     @location(1) @interpolate(flat) tex_layer: u32,
     @location(2) light: f32,
     @location(3) cam_dist: f32,
+    @location(4) world_pos: vec3<f32>,
+    @location(5) world_normal: vec3<f32>,
+    @location(6) ao_sky: vec2<f32>,
+    @location(7) is_cross_f: f32,
 };
+
+fn poisson_offset(i: i32) -> vec2<f32> {
+    switch i {
+        case 0: { return vec2<f32>(-0.94201624, -0.39906216); }
+        case 1: { return vec2<f32>(0.94558609, -0.76890725); }
+        case 2: { return vec2<f32>(-0.094184101, -0.92938870); }
+        case 3: { return vec2<f32>(0.34495938, 0.29387760); }
+        case 4: { return vec2<f32>(-0.91588581, 0.45771432); }
+        case 5: { return vec2<f32>(-0.81544232, -0.87912464); }
+        case 6: { return vec2<f32>(-0.38277543, 0.27676845); }
+        case 7: { return vec2<f32>(0.97484398, 0.75648379); }
+        case 8: { return vec2<f32>(0.44323325, -0.97511554); }
+        case 9: { return vec2<f32>(0.53742981, -0.47373420); }
+        case 10: { return vec2<f32>(-0.26496911, -0.41893023); }
+        case 11: { return vec2<f32>(0.79197514, 0.19090188); }
+        case 12: { return vec2<f32>(-0.24188840, 0.99706507); }
+        case 13: { return vec2<f32>(-0.81409955, 0.91437590); }
+        case 14: { return vec2<f32>(0.19984126, 0.78641367); }
+        default: { return vec2<f32>(0.14383161, -0.14100790); }
+    }
+}
+
+fn sample_cascade_pcf(world_pos: vec3<f32>, normal: vec3<f32>, cascade_idx: i32, soft: bool, taps: i32, rot_angle: f32) -> f32 {
+    var vp = lighting.cascade_vp_0;
+    var scale_mul = 1.0;
+    if cascade_idx == 1 {
+        vp = lighting.cascade_vp_1;
+        scale_mul = 2.0;
+    } else if cascade_idx == 2 {
+        vp = lighting.cascade_vp_2;
+        scale_mul = 4.0;
+    }
+    let biased_pos = world_pos + normal * (lighting.shadow_params.y * scale_mul);
+    let sc = vp * vec4<f32>(biased_pos, 1.0);
+    let ndc = sc.xyz / max(sc.w, 1e-5);
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || ndc.z <= 0.0 || ndc.z >= 1.0 {
+        return 1.0;
+    }
+    let cmp_z = clamp(ndc.z - lighting.shadow_params.z * scale_mul, 0.0, 1.0);
+    if !soft || taps <= 1 {
+        return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, cascade_idx, cmp_z);
+    }
+    let s = sin(rot_angle);
+    let c = cos(rot_angle);
+    let spread = lighting.shadow_params.x * 1.65;
+    var sum = 0.0;
+    let count = min(taps, 16);
+    for (var i = 0; i < count; i = i + 1) {
+        let off = poisson_offset(i);
+        let rot = vec2<f32>(off.x * c - off.y * s, off.x * s + off.y * c);
+        sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + rot * spread, cascade_idx, cmp_z);
+    }
+    return sum / f32(count);
+}
+
+fn eval_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, cam_dist: f32, pixel_xy: vec2<f32>, soft: bool, taps: i32) -> f32 {
+    let max_dist = lighting.cascade_splits.w;
+    if cam_dist >= max_dist {
+        return 1.0;
+    }
+    let angle = fract(sin(dot(pixel_xy, vec2<f32>(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+    var cascade_idx = 0;
+    var split_end = lighting.cascade_splits.x;
+    if cam_dist > lighting.cascade_splits.y && lighting.cascade_splits.z > lighting.cascade_splits.y + 0.5 {
+        cascade_idx = 2;
+        split_end = lighting.cascade_splits.z;
+    } else if cam_dist > lighting.cascade_splits.x && lighting.cascade_splits.y > lighting.cascade_splits.x + 0.5 {
+        cascade_idx = 1;
+        split_end = lighting.cascade_splits.y;
+    }
+    var vis = sample_cascade_pcf(world_pos, normal, cascade_idx, soft, taps, angle);
+    if cascade_idx < 2 {
+        let blend_start = split_end * 0.85;
+        let next_exists = (cascade_idx == 0 && lighting.cascade_splits.y > lighting.cascade_splits.x + 0.5)
+            || (cascade_idx == 1 && lighting.cascade_splits.z > lighting.cascade_splits.y + 0.5);
+        if next_exists && cam_dist > blend_start {
+            let next_vis = sample_cascade_pcf(world_pos, normal, cascade_idx + 1, soft, taps, angle);
+            let t = clamp((cam_dist - blend_start) / max(split_end - blend_start, 0.01), 0.0, 1.0);
+            vis = mix(vis, next_vis, t);
+        }
+    }
+    let edge_fade = smoothstep(max_dist * 0.85, max_dist, cam_dist);
+    return mix(vis, 1.0, edge_fade);
+}
 
 fn face_normal(face_dir: u32) -> vec3<f32> {
     switch face_dir {
@@ -767,6 +1224,10 @@ fn vs_main(
             out.tex_layer = 0u;
             out.light = 0.0;
             out.cam_dist = 0.0;
+            out.world_pos = vec3<f32>(0.0);
+            out.world_normal = vec3<f32>(0.0, 1.0, 0.0);
+            out.ao_sky = vec2<f32>(1.0, 0.0);
+            out.is_cross_f = 0.0;
             return out;
         }
     }
@@ -795,13 +1256,53 @@ fn vs_main(
     out.tex_layer = tex_layer;
     out.light = sun_factor * ao_factor * light_factor * day_factor;
     out.cam_dist = distance(world_pos, camera.camera_pos.xyz);
+    out.world_pos = world_pos;
+    out.world_normal = select(face_normal(face_dir), vec3<f32>(0.0, 1.0, 0.0), is_cross);
+    out.ao_sky = vec2<f32>(ao_factor, light_factor);
+    out.is_cross_f = select(0.0, 1.0, is_cross);
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let tex_color = textureSample(block_tex, block_sampler, in.uv, i32(in.tex_layer));
-    let lit_rgb = tex_color.rgb * in.light;
+    let flags = u32(max(lighting.sky_ambient_flags.w, 0.0) + 0.5);
+    let dyn_sun = (flags & 1u) != 0u;
+    let shadows_on = (flags & 2u) != 0u;
+    let soft_on = (flags & 4u) != 0u;
+    let refl_on = (flags & 128u) != 0u;
+
+    var lit_rgb = tex_color.rgb * in.light;
+    if dyn_sun || shadows_on || refl_on {
+        let n = normalize(in.world_normal);
+        var shadow_vis = 1.0;
+        if shadows_on {
+            let taps = i32(lighting.shadow_params.w + 0.5);
+            shadow_vis = eval_csm_shadow(in.world_pos, n, in.cam_dist, in.clip_pos.xy, soft_on, taps);
+        }
+        let l_dir = normalize(lighting.light_dir_strength.xyz);
+        let l_str = lighting.light_dir_strength.w;
+        if dyn_sun {
+            let sky_light = in.ao_sky.y;
+            let ao = in.ao_sky.x;
+            let sky_exp = smoothstep(0.10, 0.85, sky_light);
+            let ndotl = max(dot(n, l_dir), 0.0);
+            let direct = lighting.sun_color_ambient_floor.rgb * (ndotl * l_str * shadow_vis * sky_exp);
+            let hemi = 0.72 + 0.28 * n.y;
+            let amb = lighting.sky_ambient_flags.rgb * (hemi * ao * max(sky_light, 0.06) * lighting.sun_color_ambient_floor.w);
+            lit_rgb = tex_color.rgb * (direct + amb);
+        } else if shadows_on {
+            lit_rgb = lit_rgb * mix(0.45, 1.0, shadow_vis);
+        }
+        if refl_on || dyn_sun {
+            let v_dir = normalize(camera.camera_pos.xyz - in.world_pos);
+            let fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(n, v_dir), 0.0), 5.0);
+            let h_dir = normalize(l_dir + v_dir);
+            let spec = pow(max(dot(n, h_dir), 0.0), 48.0) * shadow_vis * l_str * 0.45;
+            lit_rgb = lit_rgb + camera.fog_color.rgb * (fresnel * 0.35) + lighting.sun_color_ambient_floor.rgb * spec;
+        }
+    }
+
     let fog_start = camera.fog_start_end.x;
     let fog_end = camera.fog_start_end.y;
     let fog_t = clamp((in.cam_dist - fog_start) / max(fog_end - fog_start, 1.0), 0.0, 1.0);
@@ -1095,6 +1596,7 @@ pub struct VoxelRenderer {
     graphics_config: GraphicsConfig,
     scene_targets: SceneTargets,
     post_processor: PostProcessor,
+    shadow_stage: ShadowStage,
 }
 
 /// Camera framing for one [`Renderer::render_frame`] invocation.
@@ -1189,6 +1691,7 @@ fn create_world_pipelines(
     chunk_bgl: &wgpu::BindGroupLayout,
     sky_bgl: &wgpu::BindGroupLayout,
     weather_bgl: &wgpu::BindGroupLayout,
+    shadow_stage: &ShadowStage,
     target_format: wgpu::TextureFormat,
     sample_count: u32,
 ) -> WorldPipelines {
@@ -1198,7 +1701,12 @@ fn create_world_pipelines(
         alpha_to_coverage_enabled: false,
     };
 
-    let mob_pipeline = create_model_pipeline_for(ctx, camera_bgl, target_format, sample_count);
+    let mob_pipeline = shadow_stage.create_mob_receiver_pipeline(
+        &ctx.device,
+        camera_bgl,
+        target_format,
+        sample_count,
+    );
     let sky_pipeline =
         sky::create_sky_pipeline_for(ctx, camera_bgl, sky_bgl, target_format, sample_count);
     let weather_pipeline = weather::create_weather_pipeline_for(
@@ -1220,7 +1728,7 @@ fn create_world_pipelines(
         .device
         .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("voxel_pipeline_layout"),
-            bind_group_layouts: &[camera_bgl, chunk_bgl],
+            bind_group_layouts: &[camera_bgl, chunk_bgl, &shadow_stage.lighting_shadow_bgl],
             push_constant_ranges: &[],
         });
 
@@ -1564,12 +2072,27 @@ impl VoxelRenderer {
         let (weather_vertex_buffer, weather_vertex_count) =
             weather::create_weather_vertex_buffer(&ctx.device);
 
+        let scene_targets = SceneTargets::new(
+            &ctx.device,
+            &graphics_config,
+            ctx.config.width,
+            ctx.config.height,
+        );
+        let shadow_stage = ShadowStage::new(
+            ctx,
+            &camera_bgl,
+            &chunk_bind_group_layout,
+            &graphics_config,
+            &scene_targets,
+        );
+
         let world_pipelines = create_world_pipelines(
             ctx,
             &camera_bgl,
             &chunk_bind_group_layout,
             &sky_bind_group_layout,
             &weather_bgl,
+            &shadow_stage,
             graphics_config.scene_format(),
             graphics_config.sample_count(),
         );
@@ -1589,12 +2112,6 @@ impl VoxelRenderer {
             false,
         );
 
-        let scene_targets = SceneTargets::new(
-            &ctx.device,
-            &graphics_config,
-            ctx.config.width,
-            ctx.config.height,
-        );
         let post_processor = PostProcessor::new(ctx, &scene_targets);
 
         Self {
@@ -1624,6 +2141,7 @@ impl VoxelRenderer {
             graphics_config,
             scene_targets,
             post_processor,
+            shadow_stage,
         }
     }
 
@@ -1687,15 +2205,23 @@ impl VoxelRenderer {
             );
             self.post_processor
                 .rebuild_bind_groups(&ctx.device, &self.scene_targets);
+            self.shadow_stage
+                .rebuild_targets(&ctx.device, &next, &self.scene_targets);
         }
 
         if scope == ReconfigScope::PipelinesAndTargets {
+            self.shadow_stage.rebuild_pipelines(
+                &ctx.device,
+                &self.camera_bind_group_layout,
+                &self.scene_targets,
+            );
             let world_pipelines = create_world_pipelines(
                 ctx,
                 &self.camera_bind_group_layout,
                 &self.chunk_bind_group_layout,
                 &self.sky_bind_group_layout,
                 &self.weather_bind_group_layout,
+                &self.shadow_stage,
                 next.scene_format(),
                 next.sample_count(),
             );
@@ -1723,6 +2249,8 @@ impl VoxelRenderer {
         self.scene_targets = SceneTargets::new(&ctx.device, &self.graphics_config, width, height);
         self.post_processor
             .rebuild_bind_groups(&ctx.device, &self.scene_targets);
+        self.shadow_stage
+            .rebuild_targets(&ctx.device, &self.graphics_config, &self.scene_targets);
     }
 
     /// Draw one frame: sky, world, post-processing chain, native HUD overlays,
@@ -1860,11 +2388,33 @@ impl VoxelRenderer {
         let (world_color_view, world_resolve_target) =
             self.scene_targets.world_color_attachment_views();
 
+        let cascade_vps = self.shadow_stage.update_frame_uniforms(
+            ctx,
+            &effective_cam,
+            aspect,
+            &sky.celestial,
+            sky.day_factor,
+            sky.weather,
+            sky.weather_phase,
+            &self.graphics_config,
+            &self.scene_targets,
+        );
+
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame_encoder"),
             });
+
+        self.shadow_stage.encode_shadow_passes(
+            &mut encoder,
+            &self.camera_bind_group,
+            store,
+            mob_vertex_buffer.as_ref(),
+            mob_vertices.len() as u32,
+            &cascade_vps,
+            &self.graphics_config,
+        );
 
         let mut visible_chunks = 0usize;
 
@@ -1949,6 +2499,7 @@ impl VoxelRenderer {
 
             rpass.set_pipeline(&self.voxel_pipeline);
             rpass.set_bind_group(0, &self.camera_bind_group, &[]);
+            rpass.set_bind_group(2, self.shadow_stage.lighting_shadow_bind_group(), &[]);
 
             let cs = CHUNK_SIZE as f32;
             for gpu_chunk in store.chunks.values() {
@@ -1986,12 +2537,13 @@ impl VoxelRenderer {
             // terrain wrote depth and occludes the models) and BEFORE the
             // water draw (so the opaque model depth write occludes water
             // behind a model, while water still draws over models in front of
-            // it). One pipeline, one bind group and ONE draw call for the
-            // whole batch; no per-instance state. The buffer is `None` for an
-            // empty scene, so nothing is recorded.
+            // it). One pipeline and ONE draw call for the whole batch; no
+            // per-instance state. The buffer is `None` for an empty scene, so
+            // nothing is recorded.
             if let Some(mob_vertex_buffer) = mob_vertex_buffer.as_ref() {
                 rpass.set_pipeline(&self.mob_pipeline);
                 rpass.set_bind_group(0, &self.camera_bind_group, &[]);
+                rpass.set_bind_group(1, self.shadow_stage.lighting_shadow_bind_group(), &[]);
                 rpass.set_vertex_buffer(0, mob_vertex_buffer.slice(..));
                 rpass.draw(0..mob_vertices.len() as u32, 0..1);
             }
@@ -2007,6 +2559,7 @@ impl VoxelRenderer {
             // lifetimes (MEM032).
             rpass.set_pipeline(&self.voxel_pipeline);
             rpass.set_bind_group(0, &self.camera_bind_group, &[]);
+            rpass.set_bind_group(2, self.shadow_stage.lighting_shadow_bind_group(), &[]);
             for gpu_chunk in store.chunks.values() {
                 let Some(cross_buffer) = gpu_chunk.cross_vertex_buffer.as_ref() else {
                     continue;
@@ -2030,7 +2583,41 @@ impl VoxelRenderer {
                 rpass.set_vertex_buffer(0, cross_buffer.slice(..));
                 rpass.draw(0..QUAD_VERTICES, 0..gpu_chunk.cross_quad_count as u32);
             }
+        }
 
+        // Depth resolve (R32Float), MSAA-safe screen-space contact shadows, and
+        // opaque color snapshot copy for water SSR.
+        self.shadow_stage.encode_post_opaque_passes(
+            &mut encoder,
+            &self.camera_bind_group,
+            &self.scene_targets,
+            &self.graphics_config,
+        );
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("translucent_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: world_color_view,
+                    resolve_target: world_resolve_target,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: self.scene_targets.scaled_depth_view(),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            let cs = CHUNK_SIZE as f32;
             // Sorted translucent stage (water + blend): strictly AFTER cross
             // (plants are in front) and BEFORE weather/overlay. Build one
             // TranslucentChunk per chunk and draw back-to-front with the pure
@@ -2056,6 +2643,7 @@ impl VoxelRenderer {
                 effective_cam.position.z,
             ];
             rpass.set_bind_group(0, &self.camera_bind_group, &[]);
+            rpass.set_bind_group(2, self.shadow_stage.lighting_shadow_bind_group(), &[]);
             for pos in translucent_draw_order(camera_pos, &translucent_chunks) {
                 let Some(gpu_chunk) = store.chunks.get(&pos) else {
                     continue;
@@ -2117,6 +2705,15 @@ impl VoxelRenderer {
                 rpass.draw(0..world_overlay_verts.len() as u32, 0..1);
             }
         }
+
+        // Half-res raymarched volumetric sunlight (godrays) composited onto
+        // resolved scene_color before HDR bloom & tonemapping.
+        self.shadow_stage.encode_volumetric_passes(
+            &mut encoder,
+            &self.camera_bind_group,
+            &self.scene_targets,
+            &self.graphics_config,
+        );
 
         // Post-processing chain: Bloom (HDR only) -> Tonemap/Grade -> Spatial
         // Upscale (FSR 1.0 EASU / Bilinear) -> FXAA -> FSR 1.0 RCAS into `view`.
@@ -2585,21 +3182,19 @@ mod tests {
     fn water_shader_ignores_the_block_texture_and_tex_layer() {
         // MEM230/MEM232: water is shader-colored. The packed quads carry a
         // placeholder layer 0 (Grass Top) only because the format has a byte
-        // for it, so the water shader must never sample the block array.
+        // for it, so the water shader must never sample the block array or
+        // bind group 0's texture/sampler entries.
         assert!(
             WATER_SHADER_WGSL.contains("vec4<f32>(0.15, 0.35, 0.70, 0.65)"),
-            "water fragment output must be the procedural deep-blue RGBA"
+            "water fragment fallback output must preserve the procedural deep-blue RGBA"
         );
         assert!(
-            !WATER_SHADER_WGSL.contains("textureSample")
-                && !WATER_SHADER_WGSL.contains("block_tex")
-                && !WATER_SHADER_WGSL.contains("tex_layer"),
+            !WATER_SHADER_WGSL.contains("block_tex")
+                && !WATER_SHADER_WGSL.contains("tex_layer")
+                && !WATER_SHADER_WGSL.contains("@group(0) @binding(1)")
+                && !WATER_SHADER_WGSL.contains("@group(0) @binding(2)"),
             "water must not sample the block texture array or read a layer"
         );
-        // Only group 0 binding 0 (camera) and group 1 binding 0 (chunk origin)
-        // are declared; the pipeline layout may carry unused camera entries.
-        assert!(!WATER_SHADER_WGSL.contains("@binding(1)"));
-        assert!(!WATER_SHADER_WGSL.contains("@binding(2)"));
 
         // The vertex stage is the voxel decode: same day factor source, same
         // analytic planar backface cull, same fog formula in the fragment.

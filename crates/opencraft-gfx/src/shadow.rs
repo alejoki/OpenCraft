@@ -15,7 +15,7 @@ use glam::{Mat4, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 use crate::buffer::{ChunkRenderStore, QUAD_VERTICES};
-use crate::config::{GraphicsConfig, ShadowQuality};
+use crate::config::GraphicsConfig;
 use crate::context::{RenderContext, DEPTH_FORMAT};
 use crate::mesh::quad::PackedQuad;
 use crate::model::model_vertex_layout;
@@ -608,8 +608,9 @@ fn vs_main(
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let raw_n = cross(dpdx(in.world_pos), dpdy(in.world_pos));
-    let n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(raw_n), dot(raw_n, raw_n) > 1e-10);
+    let raw_n = cross(dpdy(in.world_pos), dpdx(in.world_pos));
+    let n_unit = select(vec3<f32>(0.0, 1.0, 0.0), normalize(raw_n), dot(raw_n, raw_n) > 1e-10);
+    let n = select(n_unit, -n_unit, dot(n_unit, camera.camera_pos.xyz - in.world_pos) < 0.0);
     let texel = textureSampleLevel(block_texture, block_sampler, in.uv, i32(in.tex_layer), 0.0);
 
     let flags = u32(max(lighting.sky_ambient_flags.w, 0.0) + 0.5);
@@ -2347,6 +2348,7 @@ impl ShadowStage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ShadowQuality;
 
     #[test]
     fn lighting_shadow_uniform_size_and_alignment() {
