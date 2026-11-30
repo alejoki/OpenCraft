@@ -103,15 +103,17 @@ use opencraft::player::physics::Player;
 use opencraft::player::physics::PLAYER_EYE_HEIGHT;
 use opencraft::player::physics::{InputState, InventoryCommandError};
 use opencraft::player::raycast::raycast_voxels;
-use opencraft::render::mob::{build_mob_batch_into, MobVertex};
+use opencraft::render::mob::{append_shadow_caster_mobs_into, build_mob_batch_into, MobVertex};
 use opencraft::render::texture::{
     compose_block_array_layers, generate_all_texture_layers_rgba, BLOCK_ARRAY_SPEC,
 };
 #[cfg(test)]
 use opencraft::settings::keybind::key_to_string;
+#[cfg(test)]
+use opencraft::settings::{VolumetricQuality, WaterReflections};
 use opencraft::settings::{
     load_with_warnings, GraphicsPreset, Keybinds, Resolution, Settings, SettingsWarning,
-    WindowMode, DEFAULT_SETTINGS_PATH, STANDARD_RESOLUTIONS, VOLUME_MAX, VOLUME_MIN,
+    ShadowQuality, WindowMode, DEFAULT_SETTINGS_PATH, STANDARD_RESOLUTIONS, VOLUME_MAX, VOLUME_MIN,
 };
 #[cfg(test)]
 use opencraft::startup::startup_session;
@@ -1154,6 +1156,46 @@ fn compose_menu_text(settings: &Settings, menu: &menu::SettingsMenu, pack_summar
                     VignetteQuality::Medium => "Medium",
                 };
                 format!("{}: {vig}", row.label())
+            }
+            MenuRow::DynamicSunlight => {
+                format!("{}: {}", row.label(), on_off(settings.dynamic_sunlight))
+            }
+            MenuRow::Shadows => {
+                let sh = match settings.shadows {
+                    ShadowQuality::Off => "Off",
+                    ShadowQuality::Low => "Low",
+                    ShadowQuality::Medium => "Medium",
+                    ShadowQuality::High => "High",
+                    ShadowQuality::Ultra => "Ultra",
+                };
+                format!("{}: {sh}", row.label())
+            }
+            MenuRow::ShadowDistance => {
+                format!("{}: {} blocks", row.label(), settings.shadow_distance)
+            }
+            MenuRow::SoftShadows => {
+                format!("{}: {}", row.label(), on_off(settings.soft_shadows))
+            }
+            MenuRow::ContactShadows => {
+                format!("{}: {}", row.label(), on_off(settings.contact_shadows))
+            }
+            MenuRow::VolumetricSunlight => {
+                let vs = match settings.volumetric_sunlight {
+                    VolumetricQuality::Off => "Off",
+                    VolumetricQuality::Low => "Low",
+                    VolumetricQuality::Medium => "Medium",
+                    VolumetricQuality::High => "High",
+                };
+                format!("{}: {vs}", row.label())
+            }
+            MenuRow::WaterReflections => {
+                let wr = match settings.water_reflections {
+                    WaterReflections::Off => "Off",
+                    WaterReflections::Sky => "Sky",
+                    WaterReflections::Ssr => "SSR",
+                    WaterReflections::SsrHigh => "SSR High",
+                };
+                format!("{}: {wr}", row.label())
             }
             MenuRow::Volume => format!("{}: {}%", row.label(), settings.volume),
             MenuRow::Packs => format!("{}: {pack_summary}", row.label()),
@@ -3423,6 +3465,11 @@ impl GameApp {
                 self.settings.gamma = menu::adjust_gamma(self.settings.gamma, direction);
                 sync_renderer = true;
             }
+            MenuRow::ShadowDistance => {
+                self.settings.shadow_distance =
+                    menu::adjust_shadow_distance(self.settings.shadow_distance, direction);
+                sync_renderer = true;
+            }
             _ => return,
         }
         self.finish_settings_edit(sync_renderer);
@@ -3464,6 +3511,17 @@ impl GameApp {
             }
             MenuRow::Vignette => {
                 self.settings.vignette = menu::cycle_vignette(self.settings.vignette, direction);
+            }
+            MenuRow::Shadows => {
+                self.settings.shadows = menu::cycle_shadows(self.settings.shadows, direction);
+            }
+            MenuRow::VolumetricSunlight => {
+                self.settings.volumetric_sunlight =
+                    menu::cycle_volumetric_sunlight(self.settings.volumetric_sunlight, direction);
+            }
+            MenuRow::WaterReflections => {
+                self.settings.water_reflections =
+                    menu::cycle_water_reflections(self.settings.water_reflections, direction);
             }
             _ => return false,
         }
@@ -3521,6 +3579,15 @@ impl GameApp {
             }
             MenuRow::Hdr => {
                 self.settings.hdr = !self.settings.hdr;
+            }
+            MenuRow::DynamicSunlight => {
+                self.settings.dynamic_sunlight = !self.settings.dynamic_sunlight;
+            }
+            MenuRow::SoftShadows => {
+                self.settings.soft_shadows = !self.settings.soft_shadows;
+            }
+            MenuRow::ContactShadows => {
+                self.settings.contact_shadows = !self.settings.contact_shadows;
             }
             _ => return false,
         }
@@ -7557,6 +7624,15 @@ impl ApplicationHandler for GameApp {
                         &self.session.camera,
                         aspect,
                     );
+                    if self.settings.shadows != ShadowQuality::Off {
+                        append_shadow_caster_mobs_into(
+                            &mut self.mob_vertices,
+                            &self.session,
+                            &self.session.camera,
+                            aspect,
+                            48.0,
+                        );
+                    }
                     gpu.renderer.render_frame(
                         &gpu.ctx,
                         &gpu.render_store,
@@ -8419,6 +8495,20 @@ mod tests {
             GraphicsSubTab::Quality.rows().len() + 1
         );
 
+        menu.set_graphics_sub_tab(GraphicsSubTab::Shaders);
+        let shaders_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(shaders_text.contains("Dynamic Sunlight: Off"));
+        assert!(shaders_text.contains("Shadows: Off"));
+        assert!(shaders_text.contains("Shadow Distance: 128 blocks"));
+        assert!(shaders_text.contains("Soft Shadows: On"));
+        assert!(shaders_text.contains("Contact Shadows: Off"));
+        assert!(shaders_text.contains("Godrays: Off"));
+        assert!(shaders_text.contains("Water Reflections: Off"));
+        assert_eq!(
+            shaders_text.lines().count(),
+            GraphicsSubTab::Shaders.rows().len() + 1
+        );
+
         menu.set_graphics_sub_tab(GraphicsSubTab::PostFx);
         let postfx_text = compose_menu_text(&settings, &menu, "Default");
         assert!(postfx_text.contains("HDR Pipeline: Off"));
@@ -8502,6 +8592,13 @@ mod tests {
             sharpness_pct: 25,
             gamma: 1.15,
             vignette: VignetteQuality::Low,
+            dynamic_sunlight: true,
+            shadows: ShadowQuality::High,
+            shadow_distance: 192,
+            soft_shadows: false,
+            contact_shadows: true,
+            volumetric_sunlight: VolumetricQuality::High,
+            water_reflections: WaterReflections::SsrHigh,
             ..Settings::default()
         };
         let mut menu = menu::SettingsMenu::new();
@@ -8524,6 +8621,16 @@ mod tests {
         assert!(quality_text.contains("Smooth Lighting: Off"));
         assert!(quality_text.contains("Fog: Off"));
         assert!(quality_text.contains("Weather Detail: High"));
+
+        menu.set_graphics_sub_tab(GraphicsSubTab::Shaders);
+        let shaders_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(shaders_text.contains("Dynamic Sunlight: On"));
+        assert!(shaders_text.contains("Shadows: High"));
+        assert!(shaders_text.contains("Shadow Distance: 192 blocks"));
+        assert!(shaders_text.contains("Soft Shadows: Off"));
+        assert!(shaders_text.contains("Contact Shadows: On"));
+        assert!(shaders_text.contains("Godrays: High"));
+        assert!(shaders_text.contains("Water Reflections: SSR High"));
 
         menu.set_graphics_sub_tab(GraphicsSubTab::PostFx);
         let postfx_text = compose_menu_text(&settings, &menu, "Default");
@@ -33388,6 +33495,30 @@ selected_name_secs = 0.5
         assert!(!app.settings.fog_enabled);
         assert!(app.apply_pure_toggle_row(MenuRow::Hdr));
         assert!(app.settings.hdr);
+
+        assert!(app.apply_pure_toggle_row(MenuRow::DynamicSunlight));
+        assert!(app.settings.dynamic_sunlight);
+        assert!(app.apply_pure_cycle_row(MenuRow::Shadows, AdjustDirection::Up));
+        assert_eq!(app.settings.shadows, ShadowQuality::Low);
+        app.apply_stepped_row_adjust(MenuRow::ShadowDistance, AdjustDirection::Up);
+        assert_eq!(app.settings.shadow_distance, 144);
+        assert!(app.apply_pure_toggle_row(MenuRow::SoftShadows));
+        assert!(!app.settings.soft_shadows);
+        assert!(app.apply_pure_toggle_row(MenuRow::ContactShadows));
+        assert!(app.settings.contact_shadows);
+        assert!(app.apply_pure_cycle_row(MenuRow::VolumetricSunlight, AdjustDirection::Up));
+        assert_eq!(app.settings.volumetric_sunlight, VolumetricQuality::Low);
+        assert!(app.apply_pure_cycle_row(MenuRow::WaterReflections, AdjustDirection::Up));
+        assert_eq!(app.settings.water_reflections, WaterReflections::Sky);
+
+        let gfx_cfg = app.settings.to_graphics_config();
+        assert!(gfx_cfg.dynamic_sunlight);
+        assert_eq!(gfx_cfg.shadows, ShadowQuality::Low);
+        assert_eq!(gfx_cfg.shadow_distance, 144);
+        assert!(!gfx_cfg.soft_shadows);
+        assert!(gfx_cfg.contact_shadows);
+        assert_eq!(gfx_cfg.volumetric_sunlight, VolumetricQuality::Low);
+        assert_eq!(gfx_cfg.water_reflections, WaterReflections::Sky);
 
         assert!(app.apply_pure_cycle_row(MenuRow::GraphicsPreset, AdjustDirection::Up));
         assert_eq!(app.settings.detected_preset(), GraphicsPreset::Low);
