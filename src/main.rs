@@ -11,6 +11,8 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::monitor::{MonitorHandle, VideoModeHandle};
+use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use opencraft::audio::{AudioEngine, SoundSlot};
@@ -108,8 +110,8 @@ use opencraft::render::texture::{
 #[cfg(test)]
 use opencraft::settings::keybind::key_to_string;
 use opencraft::settings::{
-    load_with_warnings, Keybinds, Settings, SettingsWarning, DEFAULT_SETTINGS_PATH, VOLUME_MAX,
-    VOLUME_MIN,
+    load_with_warnings, GraphicsPreset, Keybinds, Resolution, Settings, SettingsWarning,
+    WindowMode, DEFAULT_SETTINGS_PATH, STANDARD_RESOLUTIONS, VOLUME_MAX, VOLUME_MIN,
 };
 #[cfg(test)]
 use opencraft::startup::startup_session;
@@ -409,6 +411,151 @@ fn vsync_interval(window: &Window) -> Option<Duration> {
         .current_monitor()
         .and_then(|monitor| monitor.refresh_rate_millihertz())
         .and_then(refresh_interval)
+}
+
+/// Effective frame pacing interval combining VSync and the user frame rate
+/// cap (`0` = unlimited). Returns `None` when neither limits frame pacing.
+fn effective_frame_interval(
+    vsync: bool,
+    vsync_period: Option<Duration>,
+    frame_limit: u32,
+) -> Option<Duration> {
+    let vsync_interval = if vsync { vsync_period } else { None };
+    let cap_interval = (frame_limit > 0)
+        .then(|| Duration::from_nanos((1_000_000_000_u64 / u64::from(frame_limit)).max(1)));
+    match (vsync_interval, cap_interval) {
+        (Some(v), Some(c)) => Some(v.max(c)),
+        (v, c) => v.or(c),
+    }
+}
+
+/// Build the deduplicated, sorted resolution list starting with
+/// [`Resolution::Native`] and merging [`STANDARD_RESOLUTIONS`] with `extra`.
+fn collect_resolutions(extra: impl IntoIterator<Item = (u32, u32)>) -> Vec<Resolution> {
+    let unique: BTreeSet<(u32, u32)> = STANDARD_RESOLUTIONS
+        .into_iter()
+        .chain(extra)
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .collect();
+    std::iter::once(Resolution::Native)
+        .chain(
+            unique
+                .into_iter()
+                .map(|(width, height)| Resolution::Custom { width, height }),
+        )
+        .collect()
+}
+
+/// Available display resolutions starting with [`Resolution::Native`], merging
+/// [`STANDARD_RESOLUTIONS`] and the current/primary monitor's video modes.
+fn available_resolutions(window: Option<&Window>) -> Vec<Resolution> {
+    let monitor = window.and_then(|w| w.current_monitor().or_else(|| w.primary_monitor()));
+    let modes: Vec<(u32, u32)> = monitor
+        .map(|m| {
+            m.video_modes()
+                .map(|mode| {
+                    let size = mode.size();
+                    (size.width, size.height)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    collect_resolutions(modes)
+}
+
+fn is_wayland_display(window: &Window) -> bool {
+    matches!(
+        window.display_handle().map(|h| h.as_raw()),
+        Ok(RawDisplayHandle::Wayland(_))
+    )
+}
+
+fn select_exclusive_video_mode(
+    monitor: &MonitorHandle,
+    res: Resolution,
+) -> Option<VideoModeHandle> {
+    let target = match res {
+        Resolution::Custom { width, height } => Some((width, height)),
+        Resolution::Native => {
+            let size = monitor.size();
+            (size.width > 0 && size.height > 0).then_some((size.width, size.height))
+        }
+    };
+    let modes: Vec<_> = monitor.video_modes().collect();
+    if let Some((tw, th)) = target {
+        if let Some(exact) = modes
+            .iter()
+            .filter(|m| {
+                let s = m.size();
+                s.width == tw && s.height == th
+            })
+            .max_by_key(|m| (m.refresh_rate_millihertz(), m.bit_depth()))
+        {
+            return Some(exact.clone());
+        }
+        if matches!(res, Resolution::Custom { .. }) {
+            return None;
+        }
+    }
+    modes.into_iter().max_by_key(|m| {
+        let s = m.size();
+        (
+            u64::from(s.width) * u64::from(s.height),
+            m.refresh_rate_millihertz(),
+            m.bit_depth(),
+        )
+    })
+}
+
+/// Apply the requested [`WindowMode`] and [`Resolution`] to `window`, returning
+/// the effective mode. Exclusive fullscreen falls back gracefully to
+/// [`WindowMode::Borderless`] with a non-blocking menu notice on Wayland or
+/// when no compatible monitor video mode exists.
+fn apply_window_mode_and_resolution(
+    window: &Window,
+    mode: WindowMode,
+    res: Resolution,
+    menu: &mut menu::SettingsMenu,
+) -> WindowMode {
+    match mode {
+        WindowMode::Windowed => {
+            window.set_fullscreen(None);
+            if let Resolution::Custom { width, height } = res {
+                let _ = window.request_inner_size(PhysicalSize::new(width.max(1), height.max(1)));
+            }
+            WindowMode::Windowed
+        }
+        WindowMode::Borderless => {
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            WindowMode::Borderless
+        }
+        WindowMode::Fullscreen => {
+            if is_wayland_display(window) {
+                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                menu.set_message("Exclusive fullscreen unavailable on Wayland; using Borderless");
+                return WindowMode::Borderless;
+            }
+            let monitor = window
+                .current_monitor()
+                .or_else(|| window.primary_monitor());
+            match monitor
+                .as_ref()
+                .and_then(|m| select_exclusive_video_mode(m, res))
+            {
+                Some(vm) => {
+                    window.set_fullscreen(Some(Fullscreen::Exclusive(vm)));
+                    WindowMode::Fullscreen
+                }
+                None => {
+                    window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                    menu.set_message(
+                        "Exclusive fullscreen unavailable for this resolution; using Borderless",
+                    );
+                    WindowMode::Borderless
+                }
+            }
+        }
+    }
 }
 
 /// Join the two one-shot session notices into the single transient gameplay
@@ -740,7 +887,12 @@ fn on_off(value: bool) -> &'static str {
 /// changed.
 #[cfg(test)]
 fn compose_menu_text(settings: &Settings, menu: &menu::SettingsMenu, pack_summary: &str) -> String {
-    let cat_rows = menu.category.rows();
+    use opencraft::settings::{
+        AntiAliasing, BloomQuality, TextureFiltering, TonemapMode, UpscalingMode, VignetteQuality,
+        WeatherDetail,
+    };
+
+    let cat_rows = menu::category_rows_for(menu.category, menu.graphics_sub_tab);
     let mut lines = Vec::with_capacity(cat_rows.len() + 3);
     for &row in cat_rows {
         let line = match row {
@@ -764,9 +916,118 @@ fn compose_menu_text(settings: &Settings, menu: &menu::SettingsMenu, pack_summar
                 format!("{}: {}", row.label(), on_off(settings.fullscreen))
             }
             MenuRow::Vsync => format!("{}: {}", row.label(), on_off(settings.vsync)),
+            MenuRow::WindowMode => {
+                let mode = match settings.window_mode {
+                    WindowMode::Windowed => "Windowed",
+                    WindowMode::Borderless => "Borderless",
+                    WindowMode::Fullscreen => "Fullscreen",
+                };
+                format!("{}: {mode}", row.label())
+            }
+            MenuRow::Resolution => {
+                let res = if settings.window_mode == WindowMode::Borderless {
+                    "Native (Borderless)".to_string()
+                } else {
+                    match settings.resolution {
+                        Resolution::Native => "Native".to_string(),
+                        Resolution::Custom { width, height } => format!("{width}x{height}"),
+                    }
+                };
+                format!("{}: {res}", row.label())
+            }
+            MenuRow::FrameLimit => {
+                let limit = if settings.frame_limit == 0 {
+                    "Unlimited".to_string()
+                } else {
+                    format!("{} FPS", settings.frame_limit)
+                };
+                format!("{}: {limit}", row.label())
+            }
+            MenuRow::RenderScale => {
+                format!("{}: {}%", row.label(), settings.render_scale_pct)
+            }
+            MenuRow::Upscaling => {
+                let mode = match settings.upscaling {
+                    UpscalingMode::Bilinear => "Bilinear",
+                    UpscalingMode::Fsr1 => "FSR 1.0",
+                };
+                format!("{}: {mode}", row.label())
+            }
+            MenuRow::GraphicsPreset => {
+                let preset = match settings.detected_preset() {
+                    GraphicsPreset::Low => "Low",
+                    GraphicsPreset::Medium => "Medium",
+                    GraphicsPreset::High => "High",
+                    GraphicsPreset::Ultra => "Ultra",
+                    GraphicsPreset::Custom => "Custom",
+                };
+                format!("{}: {preset}", row.label())
+            }
+            MenuRow::AntiAliasing => {
+                let aa = match settings.anti_aliasing {
+                    AntiAliasing::Off => "Off",
+                    AntiAliasing::Fxaa => "FXAA",
+                    AntiAliasing::Msaa4x => "MSAA 4x",
+                    AntiAliasing::Msaa4xFxaa => "MSAA 4x + FXAA",
+                };
+                format!("{}: {aa}", row.label())
+            }
+            MenuRow::TextureFiltering => {
+                let tf = match settings.texture_filtering {
+                    TextureFiltering::Nearest => "Nearest",
+                    TextureFiltering::Trilinear => "Trilinear",
+                    TextureFiltering::Anisotropic2x => "AF 2x",
+                    TextureFiltering::Anisotropic4x => "AF 4x",
+                    TextureFiltering::Anisotropic8x => "AF 8x",
+                    TextureFiltering::Anisotropic16x => "AF 16x",
+                };
+                format!("{}: {tf}", row.label())
+            }
+            MenuRow::SmoothLighting => {
+                format!("{}: {}", row.label(), on_off(settings.smooth_lighting))
+            }
+            MenuRow::Fog => format!("{}: {}", row.label(), on_off(settings.fog_enabled)),
+            MenuRow::WeatherDetail => {
+                let wd = match settings.weather_detail {
+                    WeatherDetail::Off => "Off",
+                    WeatherDetail::Low => "Low",
+                    WeatherDetail::Normal => "Normal",
+                    WeatherDetail::High => "High",
+                };
+                format!("{}: {wd}", row.label())
+            }
+            MenuRow::Hdr => format!("{}: {}", row.label(), on_off(settings.hdr)),
+            MenuRow::Tonemap => {
+                let tm = match settings.tonemap {
+                    TonemapMode::None => "None",
+                    TonemapMode::Reinhard => "Reinhard",
+                    TonemapMode::Aces => "ACES",
+                    TonemapMode::Agx => "AgX",
+                };
+                format!("{}: {tm}", row.label())
+            }
+            MenuRow::Bloom => {
+                let bloom = match settings.bloom {
+                    BloomQuality::Off => "Off",
+                    BloomQuality::Low => "Low",
+                    BloomQuality::Medium => "Medium",
+                    BloomQuality::High => "High",
+                };
+                format!("{}: {bloom}", row.label())
+            }
+            MenuRow::Sharpness => format!("{}: {}%", row.label(), settings.sharpness_pct),
+            MenuRow::Gamma => format!("{}: {:.2}", row.label(), settings.gamma),
+            MenuRow::Vignette => {
+                let vig = match settings.vignette {
+                    VignetteQuality::Off => "Off",
+                    VignetteQuality::Low => "Low",
+                    VignetteQuality::Medium => "Medium",
+                };
+                format!("{}: {vig}", row.label())
+            }
             MenuRow::Volume => format!("{}: {}%", row.label(), settings.volume),
             MenuRow::Packs => format!("{}: {pack_summary}", row.label()),
-            _ => row.label().to_string(),
+            MenuRow::Close => row.label().to_string(),
         };
         lines.push(line);
     }
@@ -2894,26 +3155,52 @@ impl GameApp {
         let _ = stdout.flush();
     }
 
-    /// Route one mouse click while the menu is open: hit-test the row under
-    /// the cursor and apply that row's action. Clicks outside the panel are
-    /// ignored (no accidental gameplay); a `None` cursor position (cursor
-    /// left the window) is ignored too. Every accepted change saves
-    /// immediately (crash-safe, never deferred). Sensitivity, FOV (live to
-    /// the camera's pub `fov_y_radians`), and fullscreen (live via the
-    /// `window` param) apply HERE; the vsync row only toggles + saves here
-    /// — its surface reconfigure needs the RenderContext, whose borrow
-    /// cannot coexist with this whole-`self` method, so the caller applies
-    /// it right after (P005).
-    /// NOTE (S02-T02): takes `event_loop` because the Close row now
-    /// dispatches `SettingsIntent::Back` through the lifecycle state.
+    /// Push the current [`Settings::to_graphics_config`] into the live
+    /// [`VoxelRenderer`] when the GPU stack has been initialized.
+    fn sync_graphics_config(&mut self) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.renderer
+                .apply_graphics_config(&gpu.ctx, self.settings.to_graphics_config());
+        }
+    }
+
+    fn finish_settings_edit(&mut self, sync_renderer: bool) {
+        if sync_renderer {
+            self.sync_graphics_config();
+        }
+        save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
+    }
+
+    fn apply_window_display_mode(
+        &mut self,
+        window: &Window,
+        requested: WindowMode,
+        res: Resolution,
+    ) {
+        let effective = apply_window_mode_and_resolution(window, requested, res, &mut self.menu);
+        self.settings.window_mode = effective;
+        self.settings.fullscreen = effective != WindowMode::Windowed;
+    }
+
+    fn apply_graphics_preset(&mut self, preset: GraphicsPreset) {
+        self.settings.apply_preset(preset);
+        self.session
+            .world
+            .set_render_distance(self.settings.render_distance);
+        self.background
+            .world
+            .set_render_distance(self.settings.render_distance);
+        self.finish_settings_edit(true);
+    }
+
     fn apply_stepped_row_adjust(&mut self, row: MenuRow, direction: AdjustDirection) {
+        let mut sync_renderer = false;
         match row {
             MenuRow::MouseSensitivity => {
                 // Clamp BEFORE storing: in-memory Settings are unclamped
                 // (only load clamps), so the T01 helper is mandatory here.
                 self.settings.mouse_sensitivity =
                     menu::adjust_sensitivity(self.settings.mouse_sensitivity, direction);
-                save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
             }
             MenuRow::Fov => {
                 self.settings.fov_degrees = menu::adjust_fov(self.settings.fov_degrees, direction);
@@ -2921,20 +3208,169 @@ impl GameApp {
                 // in view_proj, so updating the pub field updates the
                 // projection with no reconstruction.
                 self.session.camera.fov_y_radians = self.settings.fov_degrees.to_radians();
-                save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
             }
             MenuRow::RenderDistance => {
                 self.apply_render_distance_adjust(direction);
+                return;
             }
             MenuRow::Volume => {
                 let next = menu::adjust_volume(i32::from(self.settings.volume), direction);
                 self.settings.volume = next.clamp(VOLUME_MIN, VOLUME_MAX) as u8;
-                save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
             }
-            _ => {}
+            MenuRow::RenderScale => {
+                self.settings.render_scale_pct =
+                    menu::adjust_render_scale(self.settings.render_scale_pct, direction);
+                sync_renderer = true;
+            }
+            MenuRow::Sharpness => {
+                self.settings.sharpness_pct =
+                    menu::adjust_sharpness(self.settings.sharpness_pct, direction);
+                sync_renderer = true;
+            }
+            MenuRow::Gamma => {
+                self.settings.gamma = menu::adjust_gamma(self.settings.gamma, direction);
+                sync_renderer = true;
+            }
+            _ => return,
+        }
+        self.finish_settings_edit(sync_renderer);
+    }
+
+    fn apply_pure_cycle_row(&mut self, row: MenuRow, direction: AdjustDirection) -> bool {
+        let mut sync_renderer = true;
+        match row {
+            MenuRow::FrameLimit => {
+                self.settings.frame_limit =
+                    menu::cycle_frame_limit(self.settings.frame_limit, direction);
+                sync_renderer = false;
+            }
+            MenuRow::Upscaling => {
+                self.settings.upscaling = menu::cycle_upscaling(self.settings.upscaling, direction);
+            }
+            MenuRow::GraphicsPreset => {
+                let next = menu::cycle_preset(self.settings.detected_preset(), direction);
+                self.apply_graphics_preset(next);
+                return true;
+            }
+            MenuRow::AntiAliasing => {
+                self.settings.anti_aliasing =
+                    menu::cycle_anti_aliasing(self.settings.anti_aliasing, direction);
+            }
+            MenuRow::TextureFiltering => {
+                self.settings.texture_filtering =
+                    menu::cycle_texture_filtering(self.settings.texture_filtering, direction);
+            }
+            MenuRow::WeatherDetail => {
+                self.settings.weather_detail =
+                    menu::cycle_weather_detail(self.settings.weather_detail, direction);
+            }
+            MenuRow::Tonemap => {
+                self.settings.tonemap = menu::cycle_tonemap(self.settings.tonemap, direction);
+            }
+            MenuRow::Bloom => {
+                self.settings.bloom = menu::cycle_bloom(self.settings.bloom, direction);
+            }
+            MenuRow::Vignette => {
+                self.settings.vignette = menu::cycle_vignette(self.settings.vignette, direction);
+            }
+            _ => return false,
+        }
+        self.finish_settings_edit(sync_renderer);
+        true
+    }
+
+    fn apply_cycle_row_adjust(
+        &mut self,
+        window: &Window,
+        row: MenuRow,
+        direction: AdjustDirection,
+    ) -> bool {
+        match row {
+            MenuRow::WindowMode => {
+                let requested = menu::cycle_window_mode(self.settings.window_mode, direction);
+                self.apply_window_display_mode(window, requested, self.settings.resolution);
+                self.finish_settings_edit(false);
+                true
+            }
+            MenuRow::Resolution => {
+                if self.settings.window_mode == WindowMode::Borderless {
+                    return false;
+                }
+                let available = available_resolutions(Some(window));
+                let next = menu::cycle_resolution(self.settings.resolution, &available, direction);
+                self.settings.resolution = next;
+                if self.settings.window_mode == WindowMode::Windowed && next == Resolution::Native {
+                    let _ = window.request_inner_size(PhysicalSize::new(1280, 720));
+                }
+                self.apply_window_display_mode(window, self.settings.window_mode, next);
+                self.finish_settings_edit(false);
+                true
+            }
+            _ => self.apply_pure_cycle_row(row, direction),
         }
     }
 
+    fn apply_pure_toggle_row(&mut self, row: MenuRow) -> bool {
+        let mut sync_renderer = true;
+        match row {
+            MenuRow::Vsync => {
+                self.settings.vsync = !self.settings.vsync;
+                if let Some(gpu) = self.gpu.as_mut() {
+                    apply_vsync(&mut gpu.ctx, self.settings.vsync);
+                }
+                sync_renderer = false;
+            }
+            MenuRow::SmoothLighting => {
+                self.settings.smooth_lighting = !self.settings.smooth_lighting;
+            }
+            MenuRow::Fog => {
+                self.settings.fog_enabled = !self.settings.fog_enabled;
+            }
+            MenuRow::Hdr => {
+                self.settings.hdr = !self.settings.hdr;
+            }
+            _ => return false,
+        }
+        self.finish_settings_edit(sync_renderer);
+        true
+    }
+
+    fn apply_toggle_row(&mut self, window: &Window, row: MenuRow) {
+        if row == MenuRow::Fullscreen {
+            let requested = if self.settings.window_mode == WindowMode::Windowed {
+                WindowMode::Borderless
+            } else {
+                WindowMode::Windowed
+            };
+            self.apply_window_display_mode(window, requested, self.settings.resolution);
+            self.finish_settings_edit(false);
+        } else {
+            self.apply_pure_toggle_row(row);
+        }
+    }
+
+    fn apply_directional_row(
+        &mut self,
+        window: &Window,
+        row: MenuRow,
+        direction: AdjustDirection,
+    ) -> bool {
+        if menu::is_stepped_row(row) {
+            self.apply_stepped_row_adjust(row, direction);
+            true
+        } else if menu::is_cycle_row(row) {
+            self.apply_cycle_row_adjust(window, row, direction)
+        } else {
+            false
+        }
+    }
+
+    /// Route one mouse click while the settings menu is open: hit-test the
+    /// target under `cursor` (including category tabs and Graphics sub-tabs),
+    /// apply the change live (display/window mode, graphics config, vsync,
+    /// camera FOV, render distance, or keybind capture), and save immediately
+    /// (crash-safe, never deferred). Disjoint `self.gpu` borrows are handled
+    /// after `self.settings` updates (P005).
     fn menu_click(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -2945,9 +3381,13 @@ impl GameApp {
         surface_h: u32,
     ) {
         let Some(cursor) = cursor else { return };
-        let Some(target) =
-            menu::hovered_settings_target(cursor, surface_w, surface_h, self.menu.category)
-        else {
+        let Some(target) = menu::hovered_settings_target_for(
+            cursor,
+            surface_w,
+            surface_h,
+            self.menu.category,
+            self.menu.graphics_sub_tab,
+        ) else {
             return;
         };
 
@@ -2958,71 +3398,60 @@ impl GameApp {
                     self.audio.play(SoundSlot::UiClick, self.settings.volume);
                 }
             }
-            SettingsTarget::SubTab(_) => {}
-            SettingsTarget::StepDown(row) => {
+            SettingsTarget::SubTab(sub_tab) => {
                 if button == MouseButton::Left {
-                    self.apply_stepped_row_adjust(row, AdjustDirection::Down);
+                    self.menu.set_graphics_sub_tab(sub_tab);
+                    self.audio.play(SoundSlot::UiClick, self.settings.volume);
+                }
+            }
+            SettingsTarget::StepDown(row) => {
+                if button == MouseButton::Left
+                    && self.apply_directional_row(window, row, AdjustDirection::Down)
+                {
                     self.audio.play(SoundSlot::UiClick, self.settings.volume);
                 }
             }
             SettingsTarget::StepUp(row) => {
-                if button == MouseButton::Left {
-                    self.apply_stepped_row_adjust(row, AdjustDirection::Up);
+                if button == MouseButton::Left
+                    && self.apply_directional_row(window, row, AdjustDirection::Up)
+                {
                     self.audio.play(SoundSlot::UiClick, self.settings.volume);
                 }
             }
             SettingsTarget::Row(row) => {
-                // One UI click per ACTING row click. Volume plays after
-                // updating so the click reflects the new level.
-                let acts = match row {
-                    MenuRow::Volume => false,
-                    MenuRow::MouseSensitivity | MenuRow::Fov | MenuRow::RenderDistance => {
-                        adjust_direction(button).is_some()
-                    }
-                    _ => true,
-                };
-                if acts {
-                    self.audio.play(SoundSlot::UiClick, self.settings.volume);
-                }
-                match row {
-                    MenuRow::Bind(action) => self.menu.begin_rebind(action),
-                    MenuRow::MouseSensitivity | MenuRow::Fov | MenuRow::RenderDistance => {
-                        if let Some(direction) = adjust_direction(button) {
-                            self.apply_stepped_row_adjust(row, direction);
-                        }
-                    }
-                    MenuRow::Volume => {
-                        if let Some(direction) = adjust_direction(button) {
-                            self.apply_stepped_row_adjust(row, direction);
+                if menu::is_stepped_row(row) || menu::is_cycle_row(row) {
+                    if let Some(direction) = adjust_direction(button) {
+                        if self.apply_directional_row(window, row, direction) {
                             self.audio.play(SoundSlot::UiClick, self.settings.volume);
                         }
                     }
-                    MenuRow::Fullscreen => {
-                        self.settings.fullscreen = !self.settings.fullscreen;
-                        if self.settings.fullscreen {
-                            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-                        } else {
-                            window.set_fullscreen(None);
+                } else if menu::is_toggle_row(row) {
+                    if button == MouseButton::Left {
+                        self.apply_toggle_row(window, row);
+                        self.audio.play(SoundSlot::UiClick, self.settings.volume);
+                    }
+                } else if button == MouseButton::Left {
+                    match row {
+                        MenuRow::Bind(action) => {
+                            self.audio.play(SoundSlot::UiClick, self.settings.volume);
+                            self.menu.begin_rebind(action);
                         }
-                        save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
+                        MenuRow::Packs => {
+                            self.audio.play(SoundSlot::UiClick, self.settings.volume);
+                            self.dispatch_screen_intent(
+                                event_loop,
+                                LifecycleIntent::Settings(SettingsIntent::Packs),
+                            );
+                        }
+                        MenuRow::Close => {
+                            self.audio.play(SoundSlot::UiClick, self.settings.volume);
+                            self.dispatch_screen_intent(
+                                event_loop,
+                                LifecycleIntent::Settings(SettingsIntent::Back),
+                            );
+                        }
+                        _ => {}
                     }
-                    MenuRow::Vsync => {
-                        self.settings.vsync = !self.settings.vsync;
-                        save_settings_or_warn(&mut self.menu, &self.settings, &self.settings_path);
-                    }
-                    MenuRow::Packs => {
-                        self.dispatch_screen_intent(
-                            event_loop,
-                            LifecycleIntent::Settings(SettingsIntent::Packs),
-                        );
-                    }
-                    MenuRow::Close => {
-                        self.dispatch_screen_intent(
-                            event_loop,
-                            LifecycleIntent::Settings(SettingsIntent::Back),
-                        );
-                    }
-                    _ => {}
                 }
             }
         }
@@ -4261,6 +4690,8 @@ impl ApplicationHandler for GameApp {
         #[rustfmt::skip]
         let ctx = RenderContext::new(instance, surface, size.width, size.height, self.settings.vsync);
         let renderer = VoxelRenderer::new(&ctx, BLOCK_ARRAY_SPEC, sky_geometry());
+        let mut renderer = renderer;
+        renderer.apply_graphics_config(&ctx, self.settings.to_graphics_config());
         // Re-apply the persisted texture pack to the freshly created GPU
         // texture (M004/S03): the renderer is still a local here, so the
         // initial upload reuses the same live-apply path as cycling. A
@@ -4372,13 +4803,17 @@ impl ApplicationHandler for GameApp {
             .collect();
 
         // Loaded video settings apply at startup too (the loaded Settings
-        // are the single source of truth for video parameters): borderless
-        // fullscreen when enabled. The vsync setting is passed into
-        // `RenderContext::new`, so the surface is configured with the right
-        // present mode from the first frame.
-        if self.settings.fullscreen {
-            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-        }
+        // are the single source of truth for video parameters). The vsync
+        // setting is passed into `RenderContext::new`, so the surface is
+        // configured with the right present mode from the first frame.
+        let effective_mode = apply_window_mode_and_resolution(
+            &window,
+            self.settings.window_mode,
+            self.settings.resolution,
+            &mut self.menu,
+        );
+        self.settings.window_mode = effective_mode;
+        self.settings.fullscreen = effective_mode != WindowMode::Windowed;
 
         // Startup cursor state follows the lifecycle screen set in
         // GameApp::new (the CLI bypass decision): a CLI-flag launch enters
@@ -4443,6 +4878,8 @@ impl ApplicationHandler for GameApp {
             }
             WindowEvent::Resized(new_size) => {
                 gpu.ctx.resize(new_size.width, new_size.height);
+                gpu.renderer
+                    .resize(&gpu.ctx, new_size.width, new_size.height);
                 // The creator overlay wraps at the surface width, so a resize
                 // must recompose it even when its text is unchanged.
                 self.creator_overlay_dirty = true;
@@ -5143,29 +5580,9 @@ impl ApplicationHandler for GameApp {
                 if screen != LifecycleScreen::Playing {
                     let (surface_w, surface_h) = (gpu.ctx.config.width, gpu.ctx.config.height);
                     if matches!(screen, LifecycleScreen::Settings(_)) {
-                        // Hit-test the clicked row BEFORE the whole-`self`
-                        // menu_click call (which must not overlap the live
-                        // gpu/window field borrows): only the Vsync row needs
-                        // a post-call surface reconfigure, and that needs gpu.
-                        let clicked = self.cursor_pos.and_then(|pos| {
-                            menu::hovered_settings_target(
-                                pos,
-                                surface_w,
-                                surface_h,
-                                self.menu.category,
-                            )
-                        });
                         let window = window.clone();
                         let cursor = self.cursor_pos;
                         self.menu_click(event_loop, &window, button, cursor, surface_w, surface_h);
-                        if clicked == Some(SettingsTarget::Row(MenuRow::Vsync)) {
-                            if let Some(gpu) = self.gpu.as_mut() {
-                                // Live apply: Fifo/Immediate present mode +
-                                // surface reconfigure (the resize path's
-                                // mechanism; see `apply_vsync`).
-                                apply_vsync(&mut gpu.ctx, self.settings.vsync);
-                            }
-                        }
                     } else {
                         // Other lifecycle screens own the click (T01 hit
                         // tests); gpu is not touched after this call on
@@ -7049,6 +7466,7 @@ impl ApplicationHandler for GameApp {
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                         let (width, height) = (gpu.ctx.config.width, gpu.ctx.config.height);
                         gpu.ctx.resize(width, height);
+                        gpu.renderer.resize(&gpu.ctx, width, height);
                     }
                     Err(wgpu::SurfaceError::OutOfMemory) => {
                         let _ = save_current_world(&mut self.session);
@@ -7279,30 +7697,26 @@ impl ApplicationHandler for GameApp {
             return;
         };
 
-        // Vsync on: Mailbox presents at vblank but does not block the render
-        // thread, so pace the loop to the monitor refresh explicitly. This
-        // keeps rendering at the display rate (instead of spinning uncapped)
-        // and avoids the half-refresh stall a blocking Fifo surface can hit
-        // on compositors that hold fullscreen scanout buffers for an extra
-        // vblank. `WaitUntil` leaves the loop idle between deadlines while
-        // still waking immediately for input events.
-        if self.settings.vsync {
-            if let Some(interval) = vsync_interval(window) {
-                let deadline =
-                    next_wait_deadline(self.last_frame + interval, self.creator_next_poll_at());
-                let now = Instant::now();
-                if now >= deadline {
-                    window.request_redraw();
-                    // `RedrawRequested` updates `last_frame`; wake once more
-                    // after the next period in case the request is delayed.
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline + interval));
-                } else {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-                }
-                return;
+        // Frame pacing: combine VSync refresh period and user frame limit
+        // (`0` = unlimited). `WaitUntil` leaves the loop idle between deadlines
+        // while waking immediately on input events; `None` falls back to `Poll`.
+        if let Some(interval) = effective_frame_interval(
+            self.settings.vsync,
+            vsync_interval(window),
+            self.settings.frame_limit,
+        ) {
+            let deadline =
+                next_wait_deadline(self.last_frame + interval, self.creator_next_poll_at());
+            let now = Instant::now();
+            if now >= deadline {
+                window.request_redraw();
+                // `RedrawRequested` updates `last_frame`; wake once more
+                // after the next period in case the request is delayed.
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline + interval));
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             }
-            // Unknown refresh rate: fall back to the old uncapped polling
-            // loop. A Fifo fallback still throttles at present time.
+            return;
         }
 
         event_loop.set_control_flow(ControlFlow::Poll);
@@ -7778,20 +8192,53 @@ mod tests {
 
     #[test]
     fn menu_text_lists_every_row_with_its_live_value() {
+        use opencraft::ui::menu::GraphicsSubTab;
+
         let settings = Settings::default();
         let mut menu = menu::SettingsMenu::new();
         menu.open();
 
         menu.set_category(menu::SettingsCategory::Graphics);
-        let gfx_text = compose_menu_text(&settings, &menu, "Default");
-        assert!(gfx_text.contains("Field of View: 75"));
-        assert!(gfx_text.contains("Render Distance: 16"));
-        assert!(gfx_text.contains("Fullscreen: Off"));
-        assert!(gfx_text.contains("VSync: Off"));
-        assert!(gfx_text.contains("Close Menu"));
+        menu.set_graphics_sub_tab(GraphicsSubTab::Display);
+        let display_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(display_text.contains("Window Mode: Windowed"));
+        assert!(display_text.contains("Resolution: Native"));
+        assert!(display_text.contains("VSync: Off"));
+        assert!(display_text.contains("Frame Limit: Unlimited"));
+        assert!(display_text.contains("Render Scale: 100%"));
+        assert!(display_text.contains("Upscaling: FSR 1.0"));
+        assert!(display_text.contains("Field of View: 75"));
+        assert!(display_text.contains("Close Menu"));
         assert_eq!(
-            gfx_text.lines().count(),
-            menu::SettingsCategory::Graphics.rows().len() + 1
+            display_text.lines().count(),
+            GraphicsSubTab::Display.rows().len() + 1
+        );
+
+        menu.set_graphics_sub_tab(GraphicsSubTab::Quality);
+        let quality_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(quality_text.contains("Graphics Preset: Custom"));
+        assert!(quality_text.contains("Render Distance: 16"));
+        assert!(quality_text.contains("Anti-Aliasing: Off"));
+        assert!(quality_text.contains("Texture Filtering: Nearest"));
+        assert!(quality_text.contains("Smooth Lighting: On"));
+        assert!(quality_text.contains("Fog: On"));
+        assert!(quality_text.contains("Weather Detail: Normal"));
+        assert_eq!(
+            quality_text.lines().count(),
+            GraphicsSubTab::Quality.rows().len() + 1
+        );
+
+        menu.set_graphics_sub_tab(GraphicsSubTab::PostFx);
+        let postfx_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(postfx_text.contains("HDR Pipeline: Off"));
+        assert!(postfx_text.contains("Tonemapping: None"));
+        assert!(postfx_text.contains("Bloom: Off"));
+        assert!(postfx_text.contains("Sharpening (RCAS): 0%"));
+        assert!(postfx_text.contains("Brightness / Gamma: 1.00"));
+        assert!(postfx_text.contains("Vignette: Off"));
+        assert_eq!(
+            postfx_text.lines().count(),
+            GraphicsSubTab::PostFx.rows().len() + 1
         );
 
         menu.set_category(menu::SettingsCategory::Controls);
@@ -7834,6 +8281,12 @@ mod tests {
 
     #[test]
     fn menu_text_reflects_changed_settings_values() {
+        use opencraft::settings::{
+            AntiAliasing, BloomQuality, TextureFiltering, TonemapMode, UpscalingMode,
+            VignetteQuality, WeatherDetail, WindowMode,
+        };
+        use opencraft::ui::menu::GraphicsSubTab;
+
         let settings = Settings {
             keybinds: opencraft_keybinds_jump_arrow_up(),
             mouse_sensitivity: 0.005,
@@ -7843,15 +8296,52 @@ mod tests {
             vsync: true,
             pack_stack: Vec::new(),
             volume: 100,
+            window_mode: WindowMode::Borderless,
+            frame_limit: 144,
+            render_scale_pct: 75,
+            upscaling: UpscalingMode::Bilinear,
+            anti_aliasing: AntiAliasing::Msaa4x,
+            texture_filtering: TextureFiltering::Anisotropic8x,
+            smooth_lighting: false,
+            fog_enabled: false,
+            weather_detail: WeatherDetail::High,
+            hdr: true,
+            tonemap: TonemapMode::Aces,
+            bloom: BloomQuality::Low,
+            sharpness_pct: 25,
+            gamma: 1.15,
+            vignette: VignetteQuality::Low,
             ..Settings::default()
         };
         let mut menu = menu::SettingsMenu::new();
         menu.set_category(menu::SettingsCategory::Graphics);
-        let gfx_text = compose_menu_text(&settings, &menu, "Default");
-        assert!(gfx_text.contains("Field of View: 90"));
-        assert!(gfx_text.contains("Render Distance: 24"));
-        assert!(gfx_text.contains("Fullscreen: On"));
-        assert!(gfx_text.contains("VSync: On"));
+        menu.set_graphics_sub_tab(GraphicsSubTab::Display);
+        let display_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(display_text.contains("Window Mode: Borderless"));
+        assert!(display_text.contains("Resolution: Native (Borderless)"));
+        assert!(display_text.contains("VSync: On"));
+        assert!(display_text.contains("Frame Limit: 144 FPS"));
+        assert!(display_text.contains("Render Scale: 75%"));
+        assert!(display_text.contains("Upscaling: Bilinear"));
+        assert!(display_text.contains("Field of View: 90"));
+
+        menu.set_graphics_sub_tab(GraphicsSubTab::Quality);
+        let quality_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(quality_text.contains("Render Distance: 24"));
+        assert!(quality_text.contains("Anti-Aliasing: MSAA 4x"));
+        assert!(quality_text.contains("Texture Filtering: AF 8x"));
+        assert!(quality_text.contains("Smooth Lighting: Off"));
+        assert!(quality_text.contains("Fog: Off"));
+        assert!(quality_text.contains("Weather Detail: High"));
+
+        menu.set_graphics_sub_tab(GraphicsSubTab::PostFx);
+        let postfx_text = compose_menu_text(&settings, &menu, "Default");
+        assert!(postfx_text.contains("HDR Pipeline: On"));
+        assert!(postfx_text.contains("Tonemapping: ACES"));
+        assert!(postfx_text.contains("Bloom: Low"));
+        assert!(postfx_text.contains("Sharpening (RCAS): 25%"));
+        assert!(postfx_text.contains("Brightness / Gamma: 1.15"));
+        assert!(postfx_text.contains("Vignette: Low"));
 
         menu.set_category(menu::SettingsCategory::Controls);
         let ctrl_text = compose_menu_text(&settings, &menu, "Default");
@@ -32535,6 +33025,278 @@ selected_name_secs = 0.5
         assert!(
             emit.contains("!watch::CREATOR_TOOLS") && emit.contains("!self.creator_trace"),
             "pack status/trace stays behind the dev build AND --creator-trace"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 8: Live Display, Frame Limiter & Renderer Wiring
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn effective_frame_interval_respects_vsync_and_frame_limit() {
+        let p60 = Duration::from_nanos(1_000_000_000 / 60);
+        let p144 = Duration::from_nanos(1_000_000_000 / 144);
+
+        // vsync = false, frame_limit = 0 -> None (ControlFlow::Poll)
+        assert_eq!(effective_frame_interval(false, None, 0), None);
+        assert_eq!(effective_frame_interval(false, Some(p60), 0), None);
+
+        // vsync = false, frame_limit = 60 -> Some(~16.666 ms)
+        assert_eq!(effective_frame_interval(false, None, 60), Some(p60));
+
+        // vsync = true, vsync_period = None, frame_limit = 60 -> Some(~16.666 ms)
+        assert_eq!(effective_frame_interval(true, None, 60), Some(p60));
+        assert_eq!(effective_frame_interval(true, None, 0), None);
+
+        // vsync = true, vsync_period = Some(1/144s), frame_limit = 60 -> cap wins
+        assert_eq!(effective_frame_interval(true, Some(p144), 60), Some(p60));
+
+        // vsync = true, vsync_period = Some(1/60s), frame_limit = 144 -> vsync wins
+        assert_eq!(effective_frame_interval(true, Some(p60), 144), Some(p60));
+        assert_eq!(effective_frame_interval(true, Some(p60), 0), Some(p60));
+    }
+
+    #[test]
+    fn available_resolutions_none_includes_native_and_sorted_unique_standards() {
+        use opencraft::settings::{Resolution, STANDARD_RESOLUTIONS};
+
+        let resolutions = available_resolutions(None);
+        assert_eq!(resolutions.first().copied(), Some(Resolution::Native));
+
+        let mut expected_std: Vec<(u32, u32)> = STANDARD_RESOLUTIONS.to_vec();
+        expected_std.sort_unstable();
+        expected_std.dedup();
+        let expected: Vec<Resolution> = std::iter::once(Resolution::Native)
+            .chain(
+                expected_std
+                    .into_iter()
+                    .map(|(width, height)| Resolution::Custom { width, height }),
+            )
+            .collect();
+        assert_eq!(resolutions, expected);
+    }
+
+    #[test]
+    fn collect_resolutions_merges_deduplicates_and_sorts_monitor_modes() {
+        use opencraft::settings::Resolution;
+
+        let merged = collect_resolutions([
+            (1920, 1080), // duplicate of standard
+            (1920, 1080), // duplicate refresh rate mode
+            (800, 600),   // smaller than standard
+            (0, 720),     // invalid zero width filtered out
+            (2560, 1080), // ultrawide sorted between 1920x1080 and 2560x1440
+        ]);
+        assert_eq!(merged.first().copied(), Some(Resolution::Native));
+        let pairs: Vec<(u32, u32)> = merged
+            .into_iter()
+            .skip(1)
+            .map(|r| match r {
+                Resolution::Custom { width, height } => (width, height),
+                Resolution::Native => panic!("Native must appear only at index 0"),
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (800, 600),
+                (1280, 720),
+                (1600, 900),
+                (1920, 1080),
+                (2560, 1080),
+                (2560, 1440),
+                (3840, 2160),
+            ]
+        );
+    }
+
+    fn isolated_settings_app(dir: &Path) -> GameApp {
+        let mut app = GameApp::new_with_paths(
+            CliConfig::parse_args(Vec::<String>::new()),
+            WorldSession::new_session(
+                1,
+                PathBuf::from("/nonexistent/initial.mcvx"),
+                DEFAULT_SEASON_LENGTH_DAYS,
+            ),
+            dir.join("settings.toml"),
+            dir.join("background/background.mcvx"),
+        );
+        app.catalog = WorldCatalogFs::new(dir);
+        app.enter_screen(LifecycleScreen::Playing);
+        app
+    }
+
+    #[test]
+    fn graphics_stepped_and_preset_adjustments_sync_world_and_settings() {
+        use opencraft::settings::{GraphicsPreset, RENDER_DISTANCE_MAX};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = isolated_settings_app(dir.path());
+
+        app.apply_stepped_row_adjust(MenuRow::RenderScale, AdjustDirection::Down);
+        assert_eq!(app.settings.render_scale_pct, 95);
+
+        app.apply_stepped_row_adjust(MenuRow::Sharpness, AdjustDirection::Up);
+        assert_eq!(app.settings.sharpness_pct, 5);
+
+        app.apply_stepped_row_adjust(MenuRow::Gamma, AdjustDirection::Up);
+        assert!((app.settings.gamma - 1.05).abs() < 1e-4);
+
+        app.settings.render_distance = 60;
+        app.apply_stepped_row_adjust(MenuRow::RenderDistance, AdjustDirection::Up);
+        assert_eq!(app.settings.render_distance, RENDER_DISTANCE_MAX);
+        assert_eq!(app.session.world.render_distance(), RENDER_DISTANCE_MAX);
+        assert_eq!(app.background.world.render_distance(), RENDER_DISTANCE_MAX);
+
+        app.apply_graphics_preset(GraphicsPreset::Ultra);
+        assert_eq!(app.settings.detected_preset(), GraphicsPreset::Ultra);
+        assert_eq!(app.settings.render_distance, 36);
+        assert_eq!(app.session.world.render_distance(), 36);
+        assert_eq!(app.background.world.render_distance(), 36);
+    }
+
+    #[test]
+    fn pure_cycle_and_toggle_rows_update_settings_and_persist() {
+        use opencraft::settings::{
+            load_with_warnings, AntiAliasing, BloomQuality, GraphicsPreset, TextureFiltering,
+            TonemapMode, UpscalingMode, VignetteQuality, WeatherDetail,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = isolated_settings_app(dir.path());
+
+        assert!(app.apply_pure_cycle_row(MenuRow::FrameLimit, AdjustDirection::Up));
+        assert_eq!(app.settings.frame_limit, 30);
+
+        assert!(app.apply_pure_cycle_row(MenuRow::Upscaling, AdjustDirection::Up));
+        assert_eq!(app.settings.upscaling, UpscalingMode::Bilinear);
+
+        assert!(app.apply_pure_cycle_row(MenuRow::AntiAliasing, AdjustDirection::Up));
+        assert_eq!(app.settings.anti_aliasing, AntiAliasing::Fxaa);
+
+        assert!(app.apply_pure_cycle_row(MenuRow::TextureFiltering, AdjustDirection::Up));
+        assert_eq!(app.settings.texture_filtering, TextureFiltering::Trilinear);
+
+        assert!(app.apply_pure_cycle_row(MenuRow::WeatherDetail, AdjustDirection::Up));
+        assert_eq!(app.settings.weather_detail, WeatherDetail::High);
+
+        assert!(app.apply_pure_cycle_row(MenuRow::Tonemap, AdjustDirection::Up));
+        assert_eq!(app.settings.tonemap, TonemapMode::Reinhard);
+
+        assert!(app.apply_pure_cycle_row(MenuRow::Bloom, AdjustDirection::Up));
+        assert_eq!(app.settings.bloom, BloomQuality::Low);
+
+        assert!(app.apply_pure_cycle_row(MenuRow::Vignette, AdjustDirection::Up));
+        assert_eq!(app.settings.vignette, VignetteQuality::Low);
+
+        assert!(app.apply_pure_toggle_row(MenuRow::Vsync));
+        assert!(app.settings.vsync);
+        assert!(app.apply_pure_toggle_row(MenuRow::SmoothLighting));
+        assert!(!app.settings.smooth_lighting);
+        assert!(app.apply_pure_toggle_row(MenuRow::Fog));
+        assert!(!app.settings.fog_enabled);
+        assert!(app.apply_pure_toggle_row(MenuRow::Hdr));
+        assert!(app.settings.hdr);
+
+        assert!(app.apply_pure_cycle_row(MenuRow::GraphicsPreset, AdjustDirection::Up));
+        assert_eq!(app.settings.detected_preset(), GraphicsPreset::Low);
+        assert_eq!(app.settings.render_distance, 8);
+
+        let (reloaded, warnings) = load_with_warnings(&app.settings_path);
+        assert!(
+            warnings.is_empty(),
+            "saved settings reload cleanly: {warnings:?}"
+        );
+        assert_eq!(reloaded.frame_limit, 30);
+        assert!(reloaded.vsync);
+        assert_eq!(reloaded.detected_preset(), GraphicsPreset::Low);
+    }
+
+    #[test]
+    fn graphics_wiring_source_pins_preserve_resumed_resize_and_pacing() {
+        let source = include_str!("main.rs");
+
+        let resumed = source
+            .split("fn resumed(")
+            .nth(1)
+            .expect("main.rs must define resumed")
+            .split("fn window_event(")
+            .next()
+            .expect("resumed must end before window_event");
+        assert!(
+            resumed.contains("apply_window_mode_and_resolution("),
+            "resumed must apply initial window mode and resolution"
+        );
+        assert!(
+            resumed.contains(
+                "renderer.apply_graphics_config(&ctx, self.settings.to_graphics_config())"
+            ),
+            "resumed must apply initial graphics config to VoxelRenderer before storing GpuState"
+        );
+
+        let resized = source
+            .split("WindowEvent::Resized(new_size) =>")
+            .nth(1)
+            .expect("window_event must handle Resized")
+            .split("WindowEvent::KeyboardInput")
+            .next()
+            .expect("the Resized arm must end before KeyboardInput");
+        let resized_flat = resized.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            resized_flat
+                .contains("gpu.renderer .resize(&gpu.ctx, new_size.width, new_size.height);")
+                || resized_flat
+                    .contains("gpu.renderer.resize(&gpu.ctx, new_size.width, new_size.height);"),
+            "Resized must resize VoxelRenderer alongside ctx: {resized_flat}"
+        );
+
+        let surface_lost = source
+            .split("Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) =>")
+            .nth(1)
+            .expect("RedrawRequested must handle Lost | Outdated")
+            .split("Err(wgpu::SurfaceError::OutOfMemory)")
+            .next()
+            .expect("Lost | Outdated must precede OutOfMemory");
+        assert!(
+            surface_lost.contains("gpu.renderer.resize(&gpu.ctx, width, height);"),
+            "Lost | Outdated must resize VoxelRenderer alongside ctx"
+        );
+
+        let about_to_wait = source
+            .split("fn about_to_wait(")
+            .nth(1)
+            .expect("main.rs must define about_to_wait")
+            .split("\nfn main()")
+            .next()
+            .expect("about_to_wait must end before fn main()");
+        assert!(
+            about_to_wait.contains("effective_frame_interval("),
+            "about_to_wait must pace through effective_frame_interval"
+        );
+
+        let settings_click = source
+            .split("fn sync_graphics_config(")
+            .nth(1)
+            .expect("main.rs must define sync_graphics_config")
+            .split("fn apply_render_distance_adjust(")
+            .next()
+            .expect("settings click handlers must precede apply_render_distance_adjust");
+        assert!(
+            settings_click.contains("hovered_settings_target_for(")
+                && settings_click.contains("self.menu.graphics_sub_tab"),
+            "menu_click must hit-test with the active GraphicsSubTab"
+        );
+        assert!(
+            settings_click.contains("SettingsTarget::SubTab("),
+            "menu_click must switch Graphics sub-tabs"
+        );
+        assert!(
+            settings_click.contains("self.sync_graphics_config()"),
+            "settings adjustments must sync live GraphicsConfig to VoxelRenderer"
+        );
+        assert!(
+            settings_click.contains("self.settings.window_mode == WindowMode::Borderless"),
+            "Resolution clicks must stay disabled in Borderless mode"
         );
     }
 }
