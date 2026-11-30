@@ -143,6 +143,132 @@ pub enum WeatherDetail {
     High,
 }
 
+/// Real-time cascaded shadow map quality tier.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ShadowQuality {
+    /// Real-time shadows disabled.
+    Off,
+    /// 2 cascades at 1024x1024 with 4-tap PCF.
+    Low,
+    /// 2 cascades at 2048x2048 with 8-tap PCF.
+    Medium,
+    /// 3 cascades at 2048x2048 with 12-tap PCF.
+    High,
+    /// 3 cascades at 4096x4096 with 16-tap PCF.
+    Ultra,
+}
+
+impl ShadowQuality {
+    /// Per-cascade shadow texture resolution in pixels (`1` when disabled).
+    pub const fn resolution(self) -> u32 {
+        match self {
+            Self::Off => 1,
+            Self::Low => 1024,
+            Self::Medium => 2048,
+            Self::High => 2048,
+            Self::Ultra => 4096,
+        }
+    }
+
+    /// Number of active shadow cascades (`0` when disabled).
+    pub const fn cascade_count(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 2,
+            Self::Medium => 2,
+            Self::High => 3,
+            Self::Ultra => 3,
+        }
+    }
+
+    /// Rotated Poisson-disk PCF tap count when soft shadows are enabled.
+    pub const fn pcf_taps(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 4,
+            Self::Medium => 8,
+            Self::High => 12,
+            Self::Ultra => 16,
+        }
+    }
+
+    /// Whether real-time shadow mapping is enabled.
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Half-resolution raymarched volumetric sunlight (godrays) quality tier.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VolumetricQuality {
+    /// Volumetric sunlight disabled.
+    Off,
+    /// 16 jittered raymarch steps.
+    Low,
+    /// 24 jittered raymarch steps.
+    Medium,
+    /// 36 jittered raymarch steps.
+    High,
+}
+
+impl VolumetricQuality {
+    /// Raymarch sample count per half-resolution pixel (`0` when disabled).
+    pub const fn ray_steps(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 16,
+            Self::Medium => 24,
+            Self::High => 36,
+        }
+    }
+
+    /// Whether volumetric sunlight is requested.
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Water surface shader & reflection mode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WaterReflections {
+    /// Classic procedural translucent water.
+    Off,
+    /// Animated ripples, Fresnel, underwater depth absorption, and sky/sun reflection.
+    Sky,
+    /// Sky reflection plus 24-step screen-space raymarched terrain reflections.
+    Ssr,
+    /// Sky reflection plus 48-step screen-space raymarched reflections with binary refinement.
+    SsrHigh,
+}
+
+impl WaterReflections {
+    /// Screen-space raymarch step count (`0` when SSR is not active).
+    pub const fn ssr_steps(self) -> u32 {
+        match self {
+            Self::Off | Self::Sky => 0,
+            Self::Ssr => 24,
+            Self::SsrHigh => 48,
+        }
+    }
+
+    /// Whether screen-space reflections are enabled (requires opaque color + depth snapshot).
+    pub const fn uses_ssr(self) -> bool {
+        matches!(self, Self::Ssr | Self::SsrHigh)
+    }
+
+    /// Whether shader-pack water shading (waves, depth absorption, Fresnel, reflections) is active.
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Minimum real-time shadow distance in blocks.
+pub const SHADOW_DISTANCE_MIN: u16 = 64;
+/// Maximum real-time shadow distance in blocks.
+pub const SHADOW_DISTANCE_MAX: u16 = 256;
+/// Default real-time shadow distance in blocks.
+pub const DEFAULT_SHADOW_DISTANCE: u16 = 128;
+
 /// Minimum GPU resource scope that must be rebuilt for a [`GraphicsConfig`] transition.
 ///
 /// Ordered from least invasive to most invasive so combined diffs can take the maximum.
@@ -189,6 +315,20 @@ pub struct GraphicsConfig {
     pub fog_enabled: bool,
     /// Weather precipitation particle density tier.
     pub weather_detail: WeatherDetail,
+    /// Enables dynamic directional sun/moon lighting and sky hemisphere ambient.
+    pub dynamic_sunlight: bool,
+    /// Real-time cascaded shadow map quality tier.
+    pub shadows: ShadowQuality,
+    /// Real-time shadow distance in blocks (`64..=256`).
+    pub shadow_distance: u16,
+    /// Enables rotated Poisson-disk PCF soft shadow filtering.
+    pub soft_shadows: bool,
+    /// Enables screen-space raycast contact shadows.
+    pub contact_shadows: bool,
+    /// Half-resolution raymarched volumetric sunlight (godrays) quality tier.
+    pub volumetric_sunlight: VolumetricQuality,
+    /// Water surface shader & reflection mode.
+    pub water_reflections: WaterReflections,
 }
 
 impl Default for GraphicsConfig {
@@ -207,6 +347,13 @@ impl Default for GraphicsConfig {
             smooth_lighting: true,
             fog_enabled: true,
             weather_detail: WeatherDetail::Normal,
+            dynamic_sunlight: false,
+            shadows: ShadowQuality::Off,
+            shadow_distance: DEFAULT_SHADOW_DISTANCE,
+            soft_shadows: true,
+            contact_shadows: false,
+            volumetric_sunlight: VolumetricQuality::Off,
+            water_reflections: WaterReflections::Off,
         }
     }
 }
@@ -229,6 +376,9 @@ impl GraphicsConfig {
             render_scale: clamp_finite(self.render_scale, 0.50, 2.00, defaults.render_scale),
             sharpness: clamp_finite(self.sharpness, 0.0, 1.0, defaults.sharpness),
             gamma: clamp_finite(self.gamma, 0.70, 1.50, defaults.gamma),
+            shadow_distance: self
+                .shadow_distance
+                .clamp(SHADOW_DISTANCE_MIN, SHADOW_DISTANCE_MAX),
             ..self
         }
     }
@@ -245,7 +395,12 @@ impl GraphicsConfig {
 
         let mut scope = ReconfigScope::None;
 
-        if self.render_scale != next.render_scale {
+        if self.render_scale != next.render_scale
+            || self.shadows != next.shadows
+            || self.needs_opaque_depth() != next.needs_opaque_depth()
+            || self.needs_opaque_color_copy() != next.needs_opaque_color_copy()
+            || self.volumetrics_active() != next.volumetrics_active()
+        {
             scope = scope.max(ReconfigScope::Targets);
         }
         if self.texture_filtering != next.texture_filtering {
@@ -261,11 +416,49 @@ impl GraphicsConfig {
             || self.smooth_lighting != next.smooth_lighting
             || self.fog_enabled != next.fog_enabled
             || self.weather_detail != next.weather_detail
+            || self.dynamic_sunlight != next.dynamic_sunlight
+            || self.shadow_distance != next.shadow_distance
+            || self.soft_shadows != next.soft_shadows
+            || self.contact_shadows != next.contact_shadows
+            || self.volumetric_sunlight != next.volumetric_sunlight
+            || self.water_reflections != next.water_reflections
         {
             scope = scope.max(ReconfigScope::UniformOnly);
         }
 
         scope
+    }
+
+    /// Whether cascaded shadow maps are active.
+    pub fn shadows_enabled(&self) -> bool {
+        self.shadows.is_enabled()
+    }
+
+    /// Whether screen-space raycast contact shadows are active at runtime.
+    pub fn contact_shadows_active(&self) -> bool {
+        self.contact_shadows && (self.shadows.is_enabled() || self.dynamic_sunlight)
+    }
+
+    /// Whether half-res raymarched volumetric sunlight is active at runtime.
+    pub fn volumetrics_active(&self) -> bool {
+        self.volumetric_sunlight.is_enabled() && self.shadows.is_enabled()
+    }
+
+    /// Whether the post-opaque `R32Float` depth resolve texture is required.
+    pub fn needs_opaque_depth(&self) -> bool {
+        self.water_reflections.is_enabled()
+            || self.contact_shadows_active()
+            || self.volumetrics_active()
+    }
+
+    /// Whether an opaque color snapshot copy is required for screen-space water reflections.
+    pub fn needs_opaque_color_copy(&self) -> bool {
+        self.water_reflections.uses_ssr()
+    }
+
+    /// Whether any shader-pack lighting/shadow/reflection feature is active.
+    pub fn shader_lighting_active(&self) -> bool {
+        self.dynamic_sunlight || self.shadows.is_enabled() || self.water_reflections.is_enabled()
     }
 
     /// Offscreen scene color attachment format (`Rgba16Float` for HDR, `Rgba8UnormSrgb` for LDR).
@@ -340,10 +533,171 @@ mod tests {
         assert!(cfg.smooth_lighting);
         assert!(cfg.fog_enabled);
         assert_eq!(cfg.weather_detail, WeatherDetail::Normal);
+        assert!(!cfg.dynamic_sunlight);
+        assert_eq!(cfg.shadows, ShadowQuality::Off);
+        assert_eq!(cfg.shadow_distance, DEFAULT_SHADOW_DISTANCE);
+        assert!(cfg.soft_shadows);
+        assert!(!cfg.contact_shadows);
+        assert_eq!(cfg.volumetric_sunlight, VolumetricQuality::Off);
+        assert_eq!(cfg.water_reflections, WaterReflections::Off);
 
         assert_eq!(cfg.scene_format(), TextureFormat::Rgba8UnormSrgb);
         assert_eq!(cfg.sample_count(), 1);
         assert!(!cfg.fxaa_enabled());
+        assert!(!cfg.shadows_enabled());
+        assert!(!cfg.contact_shadows_active());
+        assert!(!cfg.volumetrics_active());
+        assert!(!cfg.needs_opaque_depth());
+        assert!(!cfg.needs_opaque_color_copy());
+        assert!(!cfg.shader_lighting_active());
+    }
+
+    #[test]
+    fn shader_enums_and_gating_helpers_match_design_tiers() {
+        assert_eq!(ShadowQuality::Off.resolution(), 1);
+        assert_eq!(ShadowQuality::Off.cascade_count(), 0);
+        assert_eq!(ShadowQuality::Off.pcf_taps(), 0);
+        assert_eq!(ShadowQuality::Low.resolution(), 1024);
+        assert_eq!(ShadowQuality::Low.cascade_count(), 2);
+        assert_eq!(ShadowQuality::Low.pcf_taps(), 4);
+        assert_eq!(ShadowQuality::Medium.resolution(), 2048);
+        assert_eq!(ShadowQuality::Medium.cascade_count(), 2);
+        assert_eq!(ShadowQuality::Medium.pcf_taps(), 8);
+        assert_eq!(ShadowQuality::High.resolution(), 2048);
+        assert_eq!(ShadowQuality::High.cascade_count(), 3);
+        assert_eq!(ShadowQuality::High.pcf_taps(), 12);
+        assert_eq!(ShadowQuality::Ultra.resolution(), 4096);
+        assert_eq!(ShadowQuality::Ultra.cascade_count(), 3);
+        assert_eq!(ShadowQuality::Ultra.pcf_taps(), 16);
+
+        assert_eq!(VolumetricQuality::Off.ray_steps(), 0);
+        assert_eq!(VolumetricQuality::Low.ray_steps(), 16);
+        assert_eq!(VolumetricQuality::Medium.ray_steps(), 24);
+        assert_eq!(VolumetricQuality::High.ray_steps(), 36);
+
+        assert_eq!(WaterReflections::Off.ssr_steps(), 0);
+        assert_eq!(WaterReflections::Sky.ssr_steps(), 0);
+        assert_eq!(WaterReflections::Ssr.ssr_steps(), 24);
+        assert_eq!(WaterReflections::SsrHigh.ssr_steps(), 48);
+        assert!(!WaterReflections::Sky.uses_ssr());
+        assert!(WaterReflections::Ssr.uses_ssr());
+        assert!(WaterReflections::SsrHigh.uses_ssr());
+
+        // Volumetrics require shadows; contact shadows require shadows or dynamic sunlight.
+        let orphan = GraphicsConfig {
+            volumetric_sunlight: VolumetricQuality::High,
+            contact_shadows: true,
+            ..Default::default()
+        };
+        assert!(!orphan.volumetrics_active());
+        assert!(!orphan.contact_shadows_active());
+        assert!(!orphan.needs_opaque_depth());
+
+        let with_sun = GraphicsConfig {
+            dynamic_sunlight: true,
+            contact_shadows: true,
+            ..Default::default()
+        };
+        assert!(with_sun.contact_shadows_active());
+        assert!(with_sun.needs_opaque_depth());
+        assert!(!with_sun.needs_opaque_color_copy());
+
+        let with_shadows = GraphicsConfig {
+            shadows: ShadowQuality::Medium,
+            volumetric_sunlight: VolumetricQuality::Low,
+            water_reflections: WaterReflections::Ssr,
+            ..Default::default()
+        };
+        assert!(with_shadows.volumetrics_active());
+        assert!(with_shadows.needs_opaque_depth());
+        assert!(with_shadows.needs_opaque_color_copy());
+    }
+
+    #[test]
+    fn shader_config_clamping_and_reconfig_scopes() {
+        let low = GraphicsConfig {
+            shadow_distance: 10,
+            ..Default::default()
+        }
+        .clamped();
+        assert_eq!(low.shadow_distance, SHADOW_DISTANCE_MIN);
+
+        let high = GraphicsConfig {
+            shadow_distance: 1024,
+            ..Default::default()
+        }
+        .clamped();
+        assert_eq!(high.shadow_distance, SHADOW_DISTANCE_MAX);
+
+        let base = GraphicsConfig::default();
+        assert_eq!(
+            base.diff(GraphicsConfig {
+                dynamic_sunlight: true,
+                ..base
+            }),
+            ReconfigScope::UniformOnly
+        );
+
+        let with_shadows = GraphicsConfig {
+            shadows: ShadowQuality::Medium,
+            ..base
+        };
+        assert_eq!(base.diff(with_shadows), ReconfigScope::Targets);
+        assert_eq!(
+            with_shadows.diff(GraphicsConfig {
+                shadow_distance: 192,
+                soft_shadows: false,
+                ..with_shadows
+            }),
+            ReconfigScope::UniformOnly
+        );
+        assert_eq!(
+            with_shadows.diff(GraphicsConfig {
+                volumetric_sunlight: VolumetricQuality::Low,
+                ..with_shadows
+            }),
+            ReconfigScope::Targets
+        );
+        let with_vol = GraphicsConfig {
+            volumetric_sunlight: VolumetricQuality::Low,
+            ..with_shadows
+        };
+        assert_eq!(
+            with_vol.diff(GraphicsConfig {
+                volumetric_sunlight: VolumetricQuality::High,
+                ..with_shadows
+            }),
+            ReconfigScope::UniformOnly
+        );
+        assert_eq!(
+            base.diff(GraphicsConfig {
+                water_reflections: WaterReflections::Sky,
+                ..base
+            }),
+            ReconfigScope::Targets
+        );
+        let with_sky = GraphicsConfig {
+            water_reflections: WaterReflections::Sky,
+            ..base
+        };
+        assert_eq!(
+            with_sky.diff(GraphicsConfig {
+                water_reflections: WaterReflections::Ssr,
+                ..base
+            }),
+            ReconfigScope::Targets
+        );
+        let with_ssr = GraphicsConfig {
+            water_reflections: WaterReflections::Ssr,
+            ..base
+        };
+        assert_eq!(
+            with_ssr.diff(GraphicsConfig {
+                water_reflections: WaterReflections::SsrHigh,
+                ..base
+            }),
+            ReconfigScope::UniformOnly
+        );
     }
 
     #[test]
