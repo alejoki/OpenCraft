@@ -574,6 +574,31 @@ fn place_arrow_vertices(
 /// buffer and issues the existing single `rpass.draw(0..mob_vertices.len())`:
 /// no pipeline, uniform, stride or texture-layer change is involved. This is
 /// intentionally pure: no wgpu calls.
+fn push_mob_world_vertices(
+    out: &mut Vec<MobVertex>,
+    session: &WorldSession,
+    mob: &crate::world::mob::Mob,
+) {
+    let light = session.world.light_at_world(
+        mob.position.x.floor() as i32,
+        mob.position.y.floor() as i32,
+        mob.position.z.floor() as i32,
+    );
+    let anim = MobAnim {
+        walk_phase: mob.walk_phase,
+        walk_amount: if mob.velocity.length_squared() > 1e-6 {
+            1.0
+        } else {
+            0.0
+        },
+        light: light as f32 / 15.0,
+    };
+    let rotation = Quat::from_rotation_y(mob.yaw);
+    let start = out.len();
+    build_mob_vertices_into(out, mob.kind, anim, mob.hurt, mob.death_progress());
+    transform_vertices(&mut out[start..], rotation, mob.position);
+}
+
 pub fn build_mob_batch_into(
     out: &mut Vec<MobVertex>,
     session: &WorldSession,
@@ -594,25 +619,7 @@ pub fn build_mob_batch_into(
         if !frustum.intersects_aabb(min, max) {
             continue;
         }
-
-        let light = session.world.light_at_world(
-            mob.position.x.floor() as i32,
-            mob.position.y.floor() as i32,
-            mob.position.z.floor() as i32,
-        );
-        let anim = MobAnim {
-            walk_phase: mob.walk_phase,
-            walk_amount: if mob.velocity.length_squared() > 1e-6 {
-                1.0
-            } else {
-                0.0
-            },
-            light: light as f32 / 15.0,
-        };
-        let rotation = Quat::from_rotation_y(mob.yaw);
-        let start = out.len();
-        build_mob_vertices_into(out, mob.kind, anim, mob.hurt, mob.death_progress());
-        transform_vertices(&mut out[start..], rotation, mob.position);
+        push_mob_world_vertices(out, session, mob);
     }
 
     // Arrows: same gates as mobs, one 36-vertex box each. A zero or non-finite
@@ -639,6 +646,39 @@ pub fn build_mob_batch_into(
         let start = out.len();
         build_arrow_vertices_into(out, light as f32 / 15.0);
         transform_vertices(&mut out[start..], rotation, arrow.position);
+    }
+}
+
+/// Appends resident, finite mobs outside the camera frustum within `shadow_radius`
+/// blocks so nearby off-screen mobs continue casting shadows into the CSM maps.
+pub fn append_shadow_caster_mobs_into(
+    out: &mut Vec<MobVertex>,
+    session: &WorldSession,
+    camera: &Camera,
+    aspect: f32,
+    shadow_radius: f32,
+) {
+    if !shadow_radius.is_finite() || shadow_radius <= 0.0 {
+        return;
+    }
+    let frustum = Frustum::from_view_proj(&camera.view_proj(aspect));
+    let max_dist_sq = shadow_radius * shadow_radius;
+
+    for mob in session.mobs() {
+        if !mob.position.is_finite() || !mob.yaw.is_finite() {
+            continue;
+        }
+        if !session.mob_is_resident(mob) {
+            continue;
+        }
+        let (min, max) = mob.aabb();
+        if frustum.intersects_aabb(min, max) {
+            continue;
+        }
+        if (mob.position - camera.position).length_squared() > max_dist_sq {
+            continue;
+        }
+        push_mob_world_vertices(out, session, mob);
     }
 }
 
@@ -1409,6 +1449,42 @@ mod tests {
             out.capacity(),
             capacity,
             "a steady frame must not grow the reused buffer"
+        );
+    }
+
+    #[test]
+    fn append_shadow_caster_mobs_includes_nearby_off_frustum_without_duplicating_visible() {
+        let eye = Vec3::new(0.5, 1.6, 0.5);
+        let mut session = session();
+        session
+            .world
+            .insert_chunk_for_test(ChunkPos::new(0, 0, 0), Chunk::new_uniform(BlockId::Air));
+        session
+            .world
+            .insert_chunk_for_test(ChunkPos::new(0, 0, -1), Chunk::new_uniform(BlockId::Air));
+        // Visible in front (+Z)
+        session
+            .mobs_mut()
+            .push(Mob::new(MobKind::Pig, Vec3::new(0.5, 0.0, 5.0), 0.0));
+        // Behind camera (-Z) within 48 blocks
+        session
+            .mobs_mut()
+            .push(Mob::new(MobKind::Cow, Vec3::new(0.5, 0.0, -8.0), 0.0));
+        // Far behind camera (> 48 blocks)
+        session
+            .mobs_mut()
+            .push(Mob::new(MobKind::Zombie, Vec3::new(0.5, 0.0, -60.0), 0.0));
+
+        let camera = camera_looking_at_plus_z(eye);
+        let mut out = Vec::new();
+        build_mob_batch_into(&mut out, &session, &camera, 16.0 / 9.0);
+        assert_eq!(out.len(), MOB_VERTS_PER_MOB);
+
+        append_shadow_caster_mobs_into(&mut out, &session, &camera, 16.0 / 9.0, 48.0);
+        assert_eq!(
+            out.len(),
+            2 * MOB_VERTS_PER_MOB,
+            "only the nearby off-frustum mob should be appended"
         );
     }
 }
