@@ -281,7 +281,9 @@ impl SceneTargets {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: scene_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let scene_color_view = scene_color.create_view(&wgpu::TextureViewDescriptor::default());
@@ -318,7 +320,7 @@ impl SceneTargets {
             sample_count,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let scaled_depth_view = scaled_depth.create_view(&wgpu::TextureViewDescriptor::default());
@@ -408,6 +410,16 @@ impl SceneTargets {
     /// Resolved 1-sample scene color view sampled by bloom and tonemapping.
     pub fn scene_color_view(&self) -> &wgpu::TextureView {
         &self.scene_color_view
+    }
+
+    /// Resolved 1-sample scene color texture (used for opaque color snapshots).
+    pub fn scene_color_texture(&self) -> &wgpu::Texture {
+        &self.scene_color
+    }
+
+    /// Scaled depth texture (1x or 4x MSAA) for depth resolve passes.
+    pub fn scaled_depth_texture(&self) -> &wgpu::Texture {
+        &self.scaled_depth
     }
 
     /// Internal scaled render dimensions `(scaled_w, scaled_h)` (always `>= 1`).
