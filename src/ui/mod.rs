@@ -77,6 +77,13 @@ pub struct UiRenderer {
 }
 
 impl UiRenderer {
+    /// Construct the native-resolution UI stack.
+    ///
+    /// `block_texture_sampler` must remain the dedicated Nearest-filtered
+    /// sampler from `VoxelRenderer` (separate from the world's
+    /// `TextureFiltering` sampler) so block item icons stay crisp regardless of
+    /// world trilinear or anisotropic filtering, matching `item_icon`'s own
+    /// Nearest sprite sampler.
     pub fn new(
         ctx: &RenderContext,
         block_texture_view: &wgpu::TextureView,
@@ -224,5 +231,28 @@ impl UiPass for UiRenderer {
         // the frame loop culls labels under it and pushes the tooltip text last.
         self.tooltip_quad_renderer.draw(pass);
         let _ = self.text_renderer.render(&self.atlas, pass);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ui_icon_samplers_stay_nearest_and_independent_of_world_filtering() {
+        let mod_src = include_str!("mod.rs");
+        let new_start = mod_src.find("pub fn new(").expect("UiRenderer::new exists");
+        let new_body = &mod_src[new_start..];
+        assert!(
+            new_body.contains("IconRenderer::new_with_sprite_layers(\n                ctx,\n                block_texture_view,\n                block_texture_sampler,\n                sprite_layers,\n            )"),
+            "UiRenderer::new must forward the dedicated Nearest block_texture_sampler"
+        );
+
+        let icon_src = include_str!("item_icon.rs");
+        let sprite_sampler_at = icon_src
+            .find("label: Some(\"ui_item_sprite_sampler\")")
+            .expect("ui_item_sprite_sampler exists");
+        let sampler_block = &icon_src[sprite_sampler_at..sprite_sampler_at + 400];
+        assert!(sampler_block.contains("mag_filter: wgpu::FilterMode::Nearest"));
+        assert!(sampler_block.contains("min_filter: wgpu::FilterMode::Nearest"));
+        assert!(sampler_block.contains("mipmap_filter: wgpu::FilterMode::Nearest"));
     }
 }

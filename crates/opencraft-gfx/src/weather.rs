@@ -24,6 +24,7 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
+use crate::config::WeatherDetail;
 use crate::context::{RenderContext, DEPTH_FORMAT};
 
 /// The precipitation state the host resolves for this frame.
@@ -178,6 +179,11 @@ impl WeatherUniform {
     }
 }
 
+/// Reduced drop count per kind for [`WeatherDetail::Low`].
+pub const LOW_WEATHER_DROP_COUNT: usize = 200;
+/// Vertex count per kind for [`WeatherDetail::Low`].
+pub const LOW_WEATHER_VERTEX_COUNT: u32 = (LOW_WEATHER_DROP_COUNT * VERTICES_PER_DROP) as u32;
+
 /// Draw range `base_vertex..base_vertex + vertex_count` for a precipitation
 /// state, or `None` when there is nothing to draw.
 ///
@@ -190,6 +196,33 @@ pub fn weather_vertex_range(precipitation: Precipitation) -> Option<Range<u32>> 
         Precipitation::Clear => None,
         Precipitation::Rain => Some(0..RAIN_VERTEX_COUNT),
         Precipitation::Snowfall => Some(RAIN_VERTEX_COUNT..RAIN_VERTEX_COUNT + SNOW_VERTEX_COUNT),
+    }
+}
+
+/// Draw range `base_vertex..base_vertex + vertex_count` for `(precipitation, detail)`.
+///
+/// Returns `None` for [`Precipitation::Clear`] or [`WeatherDetail::Off`],
+/// `1200` vertices (`200` drops) for [`WeatherDetail::Low`], and the full
+/// segment (`WEATHER_DROP_COUNT` drops) for [`WeatherDetail::Normal`] and
+/// [`WeatherDetail::High`] (which draws 2 instances for `1,600` drops).
+pub fn weather_vertex_range_for_detail(
+    precipitation: Precipitation,
+    detail: WeatherDetail,
+) -> Option<Range<u32>> {
+    let base = weather_vertex_range(precipitation)?;
+    match detail {
+        WeatherDetail::Off => None,
+        WeatherDetail::Low => Some(base.start..base.start + LOW_WEATHER_VERTEX_COUNT),
+        WeatherDetail::Normal | WeatherDetail::High => Some(base),
+    }
+}
+
+/// Instance count for a [`WeatherDetail`] tier (`0` for Off, `1` for Low/Normal, `2` for High).
+pub fn weather_instance_count(detail: WeatherDetail) -> u32 {
+    match detail {
+        WeatherDetail::Off => 0,
+        WeatherDetail::Low | WeatherDetail::Normal => 1,
+        WeatherDetail::High => 2,
     }
 }
 
@@ -295,7 +328,10 @@ struct VertexOutput {
 };
 
 @vertex
-fn vs_main(vertex: WeatherVertex) -> VertexOutput {
+fn vs_main(
+    vertex: WeatherVertex,
+    @builtin(instance_index) instance_idx: u32,
+) -> VertexOutput {
     let kind = weather.params.x;
     let phase = weather.params.y;
     let fall_speed = weather.params.z;
@@ -321,10 +357,29 @@ fn vs_main(vertex: WeatherVertex) -> VertexOutput {
     // (pattern seed, phase) — no CPU mutation and no wall clock.
     let y_unwrapped = vertex.base.y - fall_speed * phase;
     let y_wrapped = y_unwrapped - floor(y_unwrapped / BOX_HEIGHT) * BOX_HEIGHT;
-    let center = camera.camera_pos.xyz + vec3<f32>(
+    let inst_f = f32(instance_idx);
+    let bx_raw = vertex.base.x + 16.0 + inst_f * 11.37;
+    let bx = select(
         vertex.base.x,
-        y_wrapped - BOX_HEIGHT * 0.5,
+        (bx_raw - floor(bx_raw / 32.0) * 32.0) - 16.0,
+        instance_idx > 0u,
+    );
+    let by_raw = y_wrapped + inst_f * 9.73;
+    let by = select(
+        y_wrapped,
+        by_raw - floor(by_raw / BOX_HEIGHT) * BOX_HEIGHT,
+        instance_idx > 0u,
+    );
+    let bz_raw = vertex.base.z + 16.0 + inst_f * 17.83;
+    let bz = select(
         vertex.base.z,
+        (bz_raw - floor(bz_raw / 32.0) * 32.0) - 16.0,
+        instance_idx > 0u,
+    );
+    let center = camera.camera_pos.xyz + vec3<f32>(
+        bx,
+        by - BOX_HEIGHT * 0.5,
+        bz,
     );
 
     // Billboard basis facing the camera, with the sky.rs fallback axis for
@@ -440,6 +495,17 @@ pub fn create_weather_pipeline(
     camera_bgl: &wgpu::BindGroupLayout,
     weather_bgl: &wgpu::BindGroupLayout,
 ) -> wgpu::RenderPipeline {
+    create_weather_pipeline_for(ctx, camera_bgl, weather_bgl, ctx.config.format, 1)
+}
+
+/// Precipitation pipeline targeting a specific offscreen `target_format` and MSAA `sample_count`.
+pub fn create_weather_pipeline_for(
+    ctx: &RenderContext,
+    camera_bgl: &wgpu::BindGroupLayout,
+    weather_bgl: &wgpu::BindGroupLayout,
+    target_format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> wgpu::RenderPipeline {
     let shader = ctx
         .device
         .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -498,7 +564,7 @@ pub fn create_weather_pipeline(
                 module: &shader,
                 entry_point: "fs_main",
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: ctx.config.format,
+                    format: target_format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -515,7 +581,11 @@ pub fn create_weather_pipeline(
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview: None,
         })
 }
@@ -814,5 +884,76 @@ mod tests {
             WEATHER_SHADER_WGSL.contains("vertex.color.a * weather.tint.a"),
             "per-drop alpha variation must combine with the kind alpha"
         );
+    }
+
+    #[test]
+    fn weather_vertex_range_for_detail_scales_drops_and_instances() {
+        use crate::config::WeatherDetail;
+
+        for detail in [
+            WeatherDetail::Off,
+            WeatherDetail::Low,
+            WeatherDetail::Normal,
+            WeatherDetail::High,
+        ] {
+            assert_eq!(
+                weather_vertex_range_for_detail(Precipitation::Clear, detail),
+                None
+            );
+        }
+
+        assert_eq!(
+            weather_vertex_range_for_detail(Precipitation::Rain, WeatherDetail::Off),
+            None
+        );
+        assert_eq!(
+            weather_vertex_range_for_detail(Precipitation::Snowfall, WeatherDetail::Off),
+            None
+        );
+
+        assert_eq!(
+            weather_vertex_range_for_detail(Precipitation::Rain, WeatherDetail::Low),
+            Some(0..1200)
+        );
+        assert_eq!(
+            weather_vertex_range_for_detail(Precipitation::Snowfall, WeatherDetail::Low),
+            Some(RAIN_VERTEX_COUNT..RAIN_VERTEX_COUNT + 1200)
+        );
+
+        assert_eq!(
+            weather_vertex_range_for_detail(Precipitation::Rain, WeatherDetail::Normal),
+            Some(0..RAIN_VERTEX_COUNT)
+        );
+        assert_eq!(
+            weather_vertex_range_for_detail(Precipitation::Snowfall, WeatherDetail::Normal),
+            Some(RAIN_VERTEX_COUNT..RAIN_VERTEX_COUNT + SNOW_VERTEX_COUNT)
+        );
+
+        assert_eq!(
+            weather_vertex_range_for_detail(Precipitation::Rain, WeatherDetail::High),
+            Some(0..RAIN_VERTEX_COUNT)
+        );
+        assert_eq!(
+            weather_vertex_range_for_detail(Precipitation::Snowfall, WeatherDetail::High),
+            Some(RAIN_VERTEX_COUNT..RAIN_VERTEX_COUNT + SNOW_VERTEX_COUNT)
+        );
+
+        assert_eq!(weather_instance_count(WeatherDetail::Off), 0);
+        assert_eq!(weather_instance_count(WeatherDetail::Low), 1);
+        assert_eq!(weather_instance_count(WeatherDetail::Normal), 1);
+        assert_eq!(weather_instance_count(WeatherDetail::High), 2);
+        assert!(WEATHER_SHADER_WGSL.contains("@builtin(instance_index)"));
+    }
+
+    #[test]
+    fn weather_shader_validates_with_naga() {
+        let module = wgpu::naga::front::wgsl::parse_str(WEATHER_SHADER_WGSL)
+            .expect("WEATHER_SHADER_WGSL parses");
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("WEATHER_SHADER_WGSL validates");
     }
 }

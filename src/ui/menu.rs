@@ -16,20 +16,28 @@ use winit::keyboard::KeyCode;
 use super::LINE_HEIGHT;
 use crate::settings::keybind::key_to_string;
 use crate::settings::{
-    Keybinds, Settings, SettingsWarning, FOV_MAX, FOV_MIN, RENDER_DISTANCE_MAX,
-    RENDER_DISTANCE_MIN, SENSITIVITY_MAX, SENSITIVITY_MIN, VOLUME_MAX, VOLUME_MIN, VOLUME_STEP,
+    AntiAliasing, BloomQuality, GraphicsPreset, Keybinds, Resolution, Settings, SettingsWarning,
+    ShadowQuality, TextureFiltering, TonemapMode, UpscalingMode, VignetteQuality,
+    VolumetricQuality, WaterReflections, WeatherDetail, WindowMode, DEFAULT_GAMMA,
+    DEFAULT_SHADOW_DISTANCE, FOV_MAX, FOV_MIN, FRAME_LIMIT_PRESETS, GAMMA_MAX, GAMMA_MIN,
+    GAMMA_STEP, RENDER_DISTANCE_MAX, RENDER_DISTANCE_MIN, RENDER_SCALE_MAX, RENDER_SCALE_MIN,
+    RENDER_SCALE_STEP, SENSITIVITY_MAX, SENSITIVITY_MIN, SHADOW_DISTANCE_MAX, SHADOW_DISTANCE_MIN,
+    SHADOW_DISTANCE_STEP, SHARPNESS_MAX, SHARPNESS_MIN, SHARPNESS_STEP, VOLUME_MAX, VOLUME_MIN,
+    VOLUME_STEP,
 };
 
 /// Panel width in px for the categorized settings menu.
 pub const MENU_WIDTH: f32 = 540.0;
-/// Panel top edge in px. Leaves room for the title strip and stats pill.
-pub const MENU_TOP: f32 = 92.0;
+/// Panel top edge in px. Lowered so 3-tier Graphics sub-tab panels fit 720p.
+pub const MENU_TOP: f32 = 56.0;
 /// Inner padding between the panel edge and content, in px.
 pub const MENU_PAD: f32 = 18.0;
 /// Header bar height on modal panels in px.
 pub const SETTINGS_HEADER_HEIGHT: f32 = 40.0;
 /// Category tab bar height in px.
 pub const TAB_BAR_HEIGHT: f32 = 32.0;
+/// Graphics sub-tab bar height in px.
+pub const SUB_TAB_BAR_HEIGHT: f32 = 28.0;
 /// Horizontal gap between category tabs in px.
 pub const TAB_GAP: f32 = 6.0;
 /// Height of one settings row card in px.
@@ -129,9 +137,8 @@ impl BindAction {
     }
 }
 
-/// One selectable menu line. The full list is 7 keybind rows plus
-/// sensitivity, FOV, render distance, fullscreen, vsync, volume, the Packs
-/// screen entry, and a close row.
+/// One selectable menu line. The legacy flat [`ROWS`] list covers the 15 core
+/// rows, while additional variants populate the categorized Graphics sub-tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuRow {
     Bind(BindAction),
@@ -143,9 +150,33 @@ pub enum MenuRow {
     Volume,
     Packs,
     Close,
+    WindowMode,
+    Resolution,
+    FrameLimit,
+    RenderScale,
+    Upscaling,
+    GraphicsPreset,
+    AntiAliasing,
+    TextureFiltering,
+    SmoothLighting,
+    Fog,
+    WeatherDetail,
+    Hdr,
+    Tonemap,
+    Bloom,
+    Sharpness,
+    Gamma,
+    Vignette,
+    DynamicSunlight,
+    Shadows,
+    ShadowDistance,
+    SoftShadows,
+    ContactShadows,
+    VolumetricSunlight,
+    WaterReflections,
 }
 
-/// All rows top-to-bottom, in menu order.
+/// All legacy flat-menu rows top-to-bottom, in menu order.
 pub const ROWS: [MenuRow; 15] = [
     MenuRow::Bind(BindAction::Forward),
     MenuRow::Bind(BindAction::Backward),
@@ -164,7 +195,7 @@ pub const ROWS: [MenuRow; 15] = [
     MenuRow::Close,
 ];
 
-/// Total number of menu rows.
+/// Total number of legacy flat-menu rows.
 pub const ROW_COUNT: usize = ROWS.len();
 
 impl MenuRow {
@@ -187,6 +218,30 @@ impl MenuRow {
             MenuRow::Volume => "Volume",
             MenuRow::Packs => "Packs",
             MenuRow::Close => "Close Menu",
+            MenuRow::WindowMode => "Window Mode",
+            MenuRow::Resolution => "Resolution",
+            MenuRow::FrameLimit => "Frame Limit",
+            MenuRow::RenderScale => "Render Scale",
+            MenuRow::Upscaling => "Upscaling",
+            MenuRow::GraphicsPreset => "Graphics Preset",
+            MenuRow::AntiAliasing => "Anti-Aliasing",
+            MenuRow::TextureFiltering => "Texture Filtering",
+            MenuRow::SmoothLighting => "Smooth Lighting",
+            MenuRow::Fog => "Fog",
+            MenuRow::WeatherDetail => "Weather Detail",
+            MenuRow::Hdr => "HDR Pipeline",
+            MenuRow::Tonemap => "Tonemapping",
+            MenuRow::Bloom => "Bloom",
+            MenuRow::Sharpness => "Sharpening (RCAS)",
+            MenuRow::Gamma => "Brightness / Gamma",
+            MenuRow::Vignette => "Vignette",
+            MenuRow::DynamicSunlight => "Dynamic Sunlight",
+            MenuRow::Shadows => "Shadows",
+            MenuRow::ShadowDistance => "Shadow Distance",
+            MenuRow::SoftShadows => "Soft Shadows",
+            MenuRow::ContactShadows => "Contact Shadows",
+            MenuRow::VolumetricSunlight => "Godrays",
+            MenuRow::WaterReflections => "Water Reflections",
         }
     }
 }
@@ -194,6 +249,104 @@ impl MenuRow {
 /// The row at `index` (0-based, top-to-bottom), or `None` past the end.
 pub fn row(index: usize) -> Option<MenuRow> {
     ROWS.get(index).copied()
+}
+
+/// Sub-tabs inside [`SettingsCategory::Graphics`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsSubTab {
+    Display,
+    Quality,
+    Shaders,
+    PostFx,
+}
+
+const DISPLAY_ROWS: [MenuRow; 7] = [
+    MenuRow::WindowMode,
+    MenuRow::Resolution,
+    MenuRow::Vsync,
+    MenuRow::FrameLimit,
+    MenuRow::RenderScale,
+    MenuRow::Upscaling,
+    MenuRow::Fov,
+];
+
+const QUALITY_ROWS: [MenuRow; 7] = [
+    MenuRow::GraphicsPreset,
+    MenuRow::RenderDistance,
+    MenuRow::AntiAliasing,
+    MenuRow::TextureFiltering,
+    MenuRow::SmoothLighting,
+    MenuRow::Fog,
+    MenuRow::WeatherDetail,
+];
+
+const SHADERS_ROWS: [MenuRow; 7] = [
+    MenuRow::DynamicSunlight,
+    MenuRow::Shadows,
+    MenuRow::ShadowDistance,
+    MenuRow::SoftShadows,
+    MenuRow::ContactShadows,
+    MenuRow::VolumetricSunlight,
+    MenuRow::WaterReflections,
+];
+
+const POST_FX_ROWS: [MenuRow; 6] = [
+    MenuRow::Hdr,
+    MenuRow::Tonemap,
+    MenuRow::Bloom,
+    MenuRow::Sharpness,
+    MenuRow::Gamma,
+    MenuRow::Vignette,
+];
+
+impl GraphicsSubTab {
+    /// All Graphics sub-tabs in strip order (left-to-right).
+    pub const ALL: [GraphicsSubTab; 4] = [
+        GraphicsSubTab::Display,
+        GraphicsSubTab::Quality,
+        GraphicsSubTab::Shaders,
+        GraphicsSubTab::PostFx,
+    ];
+
+    /// Short display title for the sub-tab.
+    pub const fn label(self) -> &'static str {
+        match self {
+            GraphicsSubTab::Display => "Display",
+            GraphicsSubTab::Quality => "Quality",
+            GraphicsSubTab::Shaders => "Shaders",
+            GraphicsSubTab::PostFx => "Post-FX",
+        }
+    }
+
+    /// The settings rows belonging to this Graphics sub-tab.
+    pub const fn rows(self) -> &'static [MenuRow] {
+        match self {
+            GraphicsSubTab::Display => &DISPLAY_ROWS,
+            GraphicsSubTab::Quality => &QUALITY_ROWS,
+            GraphicsSubTab::Shaders => &SHADERS_ROWS,
+            GraphicsSubTab::PostFx => &POST_FX_ROWS,
+        }
+    }
+
+    /// Advance to the next Graphics sub-tab (wrapping around).
+    pub const fn next(self) -> Self {
+        match self {
+            GraphicsSubTab::Display => GraphicsSubTab::Quality,
+            GraphicsSubTab::Quality => GraphicsSubTab::Shaders,
+            GraphicsSubTab::Shaders => GraphicsSubTab::PostFx,
+            GraphicsSubTab::PostFx => GraphicsSubTab::Display,
+        }
+    }
+
+    /// Move to the previous Graphics sub-tab (wrapping around).
+    pub const fn prev(self) -> Self {
+        match self {
+            GraphicsSubTab::Display => GraphicsSubTab::PostFx,
+            GraphicsSubTab::Quality => GraphicsSubTab::Display,
+            GraphicsSubTab::Shaders => GraphicsSubTab::Quality,
+            GraphicsSubTab::PostFx => GraphicsSubTab::Shaders,
+        }
+    }
 }
 
 /// Top-level categories in the reworked Settings menu.
@@ -225,6 +378,19 @@ const CONTROLS_ROWS: [MenuRow; 8] = [
 
 const AUDIO_ROWS: [MenuRow; 1] = [MenuRow::Volume];
 const PACKS_ROWS: [MenuRow; 1] = [MenuRow::Packs];
+
+/// Rows for `(category, sub_tab)` in the 3-sub-tab Settings layout.
+pub const fn category_rows_for(
+    category: SettingsCategory,
+    sub_tab: GraphicsSubTab,
+) -> &'static [MenuRow] {
+    match category {
+        SettingsCategory::Graphics => sub_tab.rows(),
+        SettingsCategory::Controls => &CONTROLS_ROWS,
+        SettingsCategory::Audio => &AUDIO_ROWS,
+        SettingsCategory::Packs => &PACKS_ROWS,
+    }
+}
 
 impl SettingsCategory {
     /// All categories in tab bar order (left-to-right).
@@ -296,9 +462,11 @@ impl SettingsCategory {
 pub enum SettingsTarget {
     /// Switch to a settings category tab.
     Tab(SettingsCategory),
-    /// Decrement a stepped value row (`[-]`).
+    /// Switch to a Graphics sub-tab.
+    SubTab(GraphicsSubTab),
+    /// Decrement or cycle backward on a stepped/cycle row (`[-]` / `<`).
     StepDown(MenuRow),
-    /// Increment a stepped value row (`[+]`).
+    /// Increment or cycle forward on a stepped/cycle row (`[+]` / `>`).
     StepUp(MenuRow),
     /// Click a row body (or Close button).
     Row(MenuRow),
@@ -309,7 +477,51 @@ pub enum SettingsTarget {
 pub const fn is_stepped_row(row: MenuRow) -> bool {
     matches!(
         row,
-        MenuRow::MouseSensitivity | MenuRow::Fov | MenuRow::RenderDistance | MenuRow::Volume
+        MenuRow::MouseSensitivity
+            | MenuRow::Fov
+            | MenuRow::RenderDistance
+            | MenuRow::Volume
+            | MenuRow::RenderScale
+            | MenuRow::Sharpness
+            | MenuRow::Gamma
+            | MenuRow::ShadowDistance
+    )
+}
+
+/// Whether `row` is a discrete multi-option setting rendered as a `< Value >`
+/// cycle widget.
+pub const fn is_cycle_row(row: MenuRow) -> bool {
+    matches!(
+        row,
+        MenuRow::WindowMode
+            | MenuRow::Resolution
+            | MenuRow::FrameLimit
+            | MenuRow::Upscaling
+            | MenuRow::GraphicsPreset
+            | MenuRow::AntiAliasing
+            | MenuRow::TextureFiltering
+            | MenuRow::WeatherDetail
+            | MenuRow::Tonemap
+            | MenuRow::Bloom
+            | MenuRow::Vignette
+            | MenuRow::Shadows
+            | MenuRow::VolumetricSunlight
+            | MenuRow::WaterReflections
+    )
+}
+
+/// Whether `row` is a boolean setting rendered as an `ON / OFF` toggle pill.
+pub const fn is_toggle_row(row: MenuRow) -> bool {
+    matches!(
+        row,
+        MenuRow::Fullscreen
+            | MenuRow::Vsync
+            | MenuRow::SmoothLighting
+            | MenuRow::Fog
+            | MenuRow::Hdr
+            | MenuRow::DynamicSunlight
+            | MenuRow::SoftShadows
+            | MenuRow::ContactShadows
     )
 }
 
@@ -327,6 +539,19 @@ pub fn stepped_fraction(row: MenuRow, settings: &Settings) -> f32 {
         }
         MenuRow::Volume => {
             f64::from(i32::from(settings.volume) - VOLUME_MIN) / f64::from(VOLUME_MAX - VOLUME_MIN)
+        }
+        MenuRow::RenderScale => {
+            f64::from(i32::from(settings.render_scale_pct) - RENDER_SCALE_MIN)
+                / f64::from(RENDER_SCALE_MAX - RENDER_SCALE_MIN)
+        }
+        MenuRow::Sharpness => {
+            f64::from(i32::from(settings.sharpness_pct) - SHARPNESS_MIN)
+                / f64::from(SHARPNESS_MAX - SHARPNESS_MIN)
+        }
+        MenuRow::Gamma => (f64::from(settings.gamma) - GAMMA_MIN) / (GAMMA_MAX - GAMMA_MIN),
+        MenuRow::ShadowDistance => {
+            f64::from(i32::from(settings.shadow_distance) - SHADOW_DISTANCE_MIN)
+                / f64::from(SHADOW_DISTANCE_MAX - SHADOW_DISTANCE_MIN)
         }
         _ => 0.0,
     };
@@ -363,6 +588,7 @@ pub struct MenuMessage {
 pub struct SettingsMenu {
     pub state: MenuState,
     pub category: SettingsCategory,
+    pub graphics_sub_tab: GraphicsSubTab,
     pub message: Option<MenuMessage>,
 }
 
@@ -377,6 +603,7 @@ impl SettingsMenu {
         Self {
             state: MenuState::Closed,
             category: SettingsCategory::Graphics,
+            graphics_sub_tab: GraphicsSubTab::Display,
             message: None,
         }
     }
@@ -386,6 +613,15 @@ impl SettingsMenu {
     pub fn set_category(&mut self, category: SettingsCategory) {
         if self.category != category {
             self.category = category;
+            self.cancel_capture();
+        }
+    }
+
+    /// Switch the active Graphics sub-tab. Cancels any pending keybind capture
+    /// when changing sub-tabs so capture never leaks across tabs.
+    pub fn set_graphics_sub_tab(&mut self, tab: GraphicsSubTab) {
+        if self.graphics_sub_tab != tab {
+            self.graphics_sub_tab = tab;
             self.cancel_capture();
         }
     }
@@ -544,15 +780,17 @@ fn settings_content_x(surface_w: u32) -> f32 {
     ((surface_w as f32 - MENU_WIDTH) / 2.0).max(0.0)
 }
 
-/// Number of visual row slots reserved for `category` (at least
+/// Number of visual row slots reserved for `(category, sub_tab)` (at least
 /// [`SETTINGS_MIN_BODY_ROWS`] so sparse tabs stay balanced).
-fn category_body_slots(category: SettingsCategory) -> usize {
-    category.rows().len().max(SETTINGS_MIN_BODY_ROWS)
+fn category_body_slots_for(category: SettingsCategory, sub_tab: GraphicsSubTab) -> usize {
+    category_rows_for(category, sub_tab)
+        .len()
+        .max(SETTINGS_MIN_BODY_ROWS)
 }
 
-/// Vertical height of the row list area for `category`.
-fn category_body_height(category: SettingsCategory) -> f32 {
-    let count = category_body_slots(category);
+/// Vertical height of the row list area for `(category, sub_tab)`.
+fn category_body_height_for(category: SettingsCategory, sub_tab: GraphicsSubTab) -> f32 {
+    let count = category_body_slots_for(category, sub_tab);
     count as f32 * SETTINGS_ROW_HEIGHT + count.saturating_sub(1) as f32 * SETTINGS_ROW_GAP
 }
 
@@ -561,21 +799,47 @@ fn tabs_top() -> f32 {
     MENU_TOP + SETTINGS_HEADER_HEIGHT + 10.0
 }
 
-/// Top edge of row 0 inside the active category.
-fn rows_top() -> f32 {
-    tabs_top() + TAB_BAR_HEIGHT + 12.0
+/// Top edge of the Graphics sub-tab bar.
+fn sub_tabs_top() -> f32 {
+    tabs_top() + TAB_BAR_HEIGHT + 8.0
 }
 
-/// Outer panel rect for the categorized Settings screen.
-pub fn settings_panel_rect(surface_w: u32, _surface_h: u32, category: SettingsCategory) -> Rect {
+/// Top edge of row 0 inside `(category, sub_tab)`.
+fn rows_top_for(category: SettingsCategory) -> f32 {
+    if category == SettingsCategory::Graphics {
+        sub_tabs_top() + SUB_TAB_BAR_HEIGHT + 10.0
+    } else {
+        tabs_top() + TAB_BAR_HEIGHT + 12.0
+    }
+}
+
+fn tab_strip_rect(surface_w: u32, idx: usize, count: usize, top: f32, height: f32) -> Rect {
+    let total_gaps = count.saturating_sub(1) as f32 * TAB_GAP;
+    let tab_w = (MENU_WIDTH - total_gaps) / count.max(1) as f32;
+    let x = settings_content_x(surface_w) + idx as f32 * (tab_w + TAB_GAP);
+    (x, top, tab_w, height)
+}
+
+/// Outer panel rect for the categorized Settings screen with explicit Graphics sub-tab.
+pub fn settings_panel_rect_for(
+    surface_w: u32,
+    _surface_h: u32,
+    category: SettingsCategory,
+    sub_tab: GraphicsSubTab,
+) -> Rect {
     let x = settings_content_x(surface_w) - MENU_PAD;
     let y = MENU_TOP;
     let width = MENU_WIDTH + 2.0 * MENU_PAD;
-    let body_h = category_body_height(category);
-    let notice_top = rows_top() + body_h + 10.0;
+    let body_h = category_body_height_for(category, sub_tab);
+    let notice_top = rows_top_for(category) + body_h + 10.0;
     let close_top = notice_top + SETTINGS_NOTICE_HEIGHT + 10.0;
     let bottom = close_top + SETTINGS_CLOSE_HEIGHT + MENU_PAD;
     (x, y, width, bottom - y)
+}
+
+/// Outer panel rect for the categorized Settings screen (defaults Graphics to Display).
+pub fn settings_panel_rect(surface_w: u32, surface_h: u32, category: SettingsCategory) -> Rect {
+    settings_panel_rect_for(surface_w, surface_h, category, GraphicsSubTab::Display)
 }
 
 /// Rect for category tab `category` in the 4-tab bar.
@@ -584,26 +848,60 @@ pub fn tab_rect(surface_w: u32, _surface_h: u32, category: SettingsCategory) -> 
         .iter()
         .position(|&c| c == category)
         .unwrap_or(0);
-    let count = SettingsCategory::ALL.len() as f32;
-    let total_gaps = (SettingsCategory::ALL.len() - 1) as f32 * TAB_GAP;
-    let tab_w = (MENU_WIDTH - total_gaps) / count;
-    let x = settings_content_x(surface_w) + idx as f32 * (tab_w + TAB_GAP);
-    (x, tabs_top(), tab_w, TAB_BAR_HEIGHT)
+    tab_strip_rect(
+        surface_w,
+        idx,
+        SettingsCategory::ALL.len(),
+        tabs_top(),
+        TAB_BAR_HEIGHT,
+    )
 }
 
-/// Rect for row `index` inside `category`, or `None` if out of range.
-pub fn category_row_rect(
+/// Rect for Graphics sub-tab `sub_tab` in the 3-tab Graphics sub-bar.
+pub fn sub_tab_rect(surface_w: u32, _surface_h: u32, sub_tab: GraphicsSubTab) -> Rect {
+    let idx = GraphicsSubTab::ALL
+        .iter()
+        .position(|&s| s == sub_tab)
+        .unwrap_or(0);
+    tab_strip_rect(
+        surface_w,
+        idx,
+        GraphicsSubTab::ALL.len(),
+        sub_tabs_top(),
+        SUB_TAB_BAR_HEIGHT,
+    )
+}
+
+/// Rect for row `index` inside `(category, sub_tab)`, or `None` if out of range.
+pub fn category_row_rect_for(
     surface_w: u32,
     _surface_h: u32,
     category: SettingsCategory,
+    sub_tab: GraphicsSubTab,
     index: usize,
 ) -> Option<Rect> {
-    if index >= category.rows().len() {
+    if index >= category_rows_for(category, sub_tab).len() {
         return None;
     }
     let x = settings_content_x(surface_w);
-    let y = rows_top() + index as f32 * (SETTINGS_ROW_HEIGHT + SETTINGS_ROW_GAP);
+    let y = rows_top_for(category) + index as f32 * (SETTINGS_ROW_HEIGHT + SETTINGS_ROW_GAP);
     Some((x, y, MENU_WIDTH, SETTINGS_ROW_HEIGHT))
+}
+
+/// Rect for row `index` inside `category` (defaults Graphics to Display).
+pub fn category_row_rect(
+    surface_w: u32,
+    surface_h: u32,
+    category: SettingsCategory,
+    index: usize,
+) -> Option<Rect> {
+    category_row_rect_for(
+        surface_w,
+        surface_h,
+        category,
+        GraphicsSubTab::Display,
+        index,
+    )
 }
 
 /// Rect for the `[-]` stepper button inside a stepped setting row.
@@ -636,40 +934,69 @@ pub fn slider_track_rect(row_rect: Rect) -> Rect {
 }
 
 /// Rect for the transient hint/warning callout banner below the rows.
-pub fn notice_rect(surface_w: u32, _surface_h: u32, category: SettingsCategory) -> Rect {
+pub fn notice_rect_for(
+    surface_w: u32,
+    _surface_h: u32,
+    category: SettingsCategory,
+    sub_tab: GraphicsSubTab,
+) -> Rect {
     let x = settings_content_x(surface_w);
-    let y = rows_top() + category_body_height(category) + 10.0;
+    let y = rows_top_for(category) + category_body_height_for(category, sub_tab) + 10.0;
     (x, y, MENU_WIDTH, SETTINGS_NOTICE_HEIGHT)
 }
 
+/// Rect for the transient hint/warning callout banner (defaults Graphics to Display).
+pub fn notice_rect(surface_w: u32, surface_h: u32, category: SettingsCategory) -> Rect {
+    notice_rect_for(surface_w, surface_h, category, GraphicsSubTab::Display)
+}
+
 /// Rect for the pinned Close Menu footer button.
-pub fn close_button_rect(surface_w: u32, surface_h: u32, category: SettingsCategory) -> Rect {
+pub fn close_button_rect_for(
+    surface_w: u32,
+    surface_h: u32,
+    category: SettingsCategory,
+    sub_tab: GraphicsSubTab,
+) -> Rect {
     let x = settings_content_x(surface_w);
-    let (_, ny, _, nh) = notice_rect(surface_w, surface_h, category);
+    let (_, ny, _, nh) = notice_rect_for(surface_w, surface_h, category, sub_tab);
     (x, ny + nh + 10.0, MENU_WIDTH, SETTINGS_CLOSE_HEIGHT)
 }
 
-/// Hit-test the categorized Settings screen: tabs, `[-]` / `[+]` steppers,
-/// row bodies, and the Close button.
-pub fn hovered_settings_target(
+/// Rect for the pinned Close Menu footer button (defaults Graphics to Display).
+pub fn close_button_rect(surface_w: u32, surface_h: u32, category: SettingsCategory) -> Rect {
+    close_button_rect_for(surface_w, surface_h, category, GraphicsSubTab::Display)
+}
+
+/// Hit-test the categorized Settings screen: tabs, Graphics sub-tabs,
+/// `[-]` / `[+]` or `<` / `>` steppers, row bodies, and the Close button.
+pub fn hovered_settings_target_for(
     cursor: (f32, f32),
     surface_w: u32,
     surface_h: u32,
     category: SettingsCategory,
+    sub_tab: GraphicsSubTab,
 ) -> Option<SettingsTarget> {
     for &tab in &SettingsCategory::ALL {
         if hit_test(cursor, tab_rect(surface_w, surface_h, tab)) {
             return Some(SettingsTarget::Tab(tab));
         }
     }
-    for (index, &row) in category.rows().iter().enumerate() {
-        let Some(rect) = category_row_rect(surface_w, surface_h, category, index) else {
+    if category == SettingsCategory::Graphics {
+        for &sub in &GraphicsSubTab::ALL {
+            if hit_test(cursor, sub_tab_rect(surface_w, surface_h, sub)) {
+                return Some(SettingsTarget::SubTab(sub));
+            }
+        }
+    }
+    for (index, &row) in category_rows_for(category, sub_tab).iter().enumerate() {
+        let Some(rect) = category_row_rect_for(surface_w, surface_h, category, sub_tab, index)
+        else {
             continue;
         };
         if !hit_test(cursor, rect) {
             continue;
         }
-        if is_stepped_row(row) {
+        if is_stepped_row(row) || is_cycle_row(row) {
             if hit_test(cursor, step_down_rect(rect)) {
                 return Some(SettingsTarget::StepDown(row));
             }
@@ -679,10 +1006,29 @@ pub fn hovered_settings_target(
         }
         return Some(SettingsTarget::Row(row));
     }
-    if hit_test(cursor, close_button_rect(surface_w, surface_h, category)) {
+    if hit_test(
+        cursor,
+        close_button_rect_for(surface_w, surface_h, category, sub_tab),
+    ) {
         return Some(SettingsTarget::Row(MenuRow::Close));
     }
     None
+}
+
+/// Hit-test the categorized Settings screen (defaults Graphics to Display).
+pub fn hovered_settings_target(
+    cursor: (f32, f32),
+    surface_w: u32,
+    surface_h: u32,
+    category: SettingsCategory,
+) -> Option<SettingsTarget> {
+    hovered_settings_target_for(
+        cursor,
+        surface_w,
+        surface_h,
+        category,
+        GraphicsSubTab::Display,
+    )
 }
 
 /// Clamp a sensitivity value to [`SENSITIVITY_MIN`, `SENSITIVITY_MAX`].
@@ -709,6 +1055,31 @@ pub fn clamp_render_distance(value: i32) -> i32 {
 /// Clamp a volume to [`VOLUME_MIN`, `VOLUME_MAX`] in percent.
 pub fn clamp_volume(value: i32) -> i32 {
     value.clamp(VOLUME_MIN, VOLUME_MAX)
+}
+
+/// Clamp a render scale percentage to [`RENDER_SCALE_MIN`, `RENDER_SCALE_MAX`].
+pub fn clamp_render_scale(value: i32) -> u16 {
+    value.clamp(RENDER_SCALE_MIN, RENDER_SCALE_MAX) as u16
+}
+
+/// Clamp a sharpening percentage to [`SHARPNESS_MIN`, `SHARPNESS_MAX`].
+pub fn clamp_sharpness(value: i32) -> u8 {
+    value.clamp(SHARPNESS_MIN, SHARPNESS_MAX) as u8
+}
+
+/// Clamp a gamma value to [`GAMMA_MIN`, `GAMMA_MAX`], falling back to
+/// [`DEFAULT_GAMMA`] for non-finite inputs.
+pub fn clamp_gamma(value: f32) -> f32 {
+    if value.is_finite() {
+        ((f64::from(value)).clamp(GAMMA_MIN, GAMMA_MAX)) as f32
+    } else {
+        DEFAULT_GAMMA
+    }
+}
+
+/// Clamp a shadow distance in blocks to [`SHADOW_DISTANCE_MIN`, `SHADOW_DISTANCE_MAX`].
+pub fn clamp_shadow_distance(value: i32) -> u16 {
+    value.clamp(SHADOW_DISTANCE_MIN, SHADOW_DISTANCE_MAX) as u16
 }
 
 /// One-step adjustment direction.
@@ -738,12 +1109,25 @@ pub fn adjust_fov(current: f32, direction: AdjustDirection) -> f32 {
     clamp_fov(current + delta)
 }
 
-/// Step the render distance up or down by [`RENDER_DISTANCE_STEP`] chunks,
-/// clamped to the valid range. Stepping past either bound pins at the bound.
+/// Step the render distance up or down adaptively: `2` chunks below/at `32`
+/// (`Up` when `current < 32`, `Down` when `current <= 32`) and `4` chunks above
+/// `32`, clamped to [`RENDER_DISTANCE_MIN`, `RENDER_DISTANCE_MAX`].
 pub fn adjust_render_distance(current: i32, direction: AdjustDirection) -> i32 {
     let delta = match direction {
-        AdjustDirection::Up => RENDER_DISTANCE_STEP,
-        AdjustDirection::Down => -RENDER_DISTANCE_STEP,
+        AdjustDirection::Up => {
+            if current < 32 {
+                RENDER_DISTANCE_STEP
+            } else {
+                4
+            }
+        }
+        AdjustDirection::Down => {
+            if current <= 32 {
+                -RENDER_DISTANCE_STEP
+            } else {
+                -4
+            }
+        }
     };
     clamp_render_distance(current + delta)
 }
@@ -756,6 +1140,243 @@ pub fn adjust_volume(current: i32, direction: AdjustDirection) -> i32 {
         AdjustDirection::Down => -VOLUME_STEP,
     };
     clamp_volume(current + delta)
+}
+
+/// Step the render scale percentage by [`RENDER_SCALE_STEP`], clamped to
+/// [`RENDER_SCALE_MIN`, `RENDER_SCALE_MAX`].
+pub fn adjust_render_scale(current: u16, direction: AdjustDirection) -> u16 {
+    let delta = match direction {
+        AdjustDirection::Up => RENDER_SCALE_STEP,
+        AdjustDirection::Down => -RENDER_SCALE_STEP,
+    };
+    clamp_render_scale(i32::from(current) + delta)
+}
+
+/// Step the sharpening percentage by [`SHARPNESS_STEP`], clamped to
+/// [`SHARPNESS_MIN`, `SHARPNESS_MAX`].
+pub fn adjust_sharpness(current: u8, direction: AdjustDirection) -> u8 {
+    let delta = match direction {
+        AdjustDirection::Up => SHARPNESS_STEP,
+        AdjustDirection::Down => -SHARPNESS_STEP,
+    };
+    clamp_sharpness(i32::from(current) + delta)
+}
+
+/// Step the display gamma by [`GAMMA_STEP`], clamped to [`GAMMA_MIN`, `GAMMA_MAX`].
+/// Rounds intermediate `f64` values to 3 decimal places to eliminate `f32` drift.
+pub fn adjust_gamma(current: f32, direction: AdjustDirection) -> f32 {
+    if !current.is_finite() {
+        return DEFAULT_GAMMA;
+    }
+    let step = (f64::from(GAMMA_STEP) * 100.0).round() / 100.0;
+    let delta = match direction {
+        AdjustDirection::Up => step,
+        AdjustDirection::Down => -step,
+    };
+    let stepped = ((f64::from(current) + delta) * 1000.0).round() / 1000.0;
+    clamp_gamma(stepped as f32)
+}
+
+fn cycle_in_slice<T: Copy + PartialEq>(items: &[T], current: T, direction: AdjustDirection) -> T {
+    if items.is_empty() {
+        return current;
+    }
+    match items.iter().position(|&item| item == current) {
+        Some(idx) => {
+            let next_idx = match direction {
+                AdjustDirection::Up => (idx + 1) % items.len(),
+                AdjustDirection::Down => (idx + items.len() - 1) % items.len(),
+            };
+            items[next_idx]
+        }
+        None => match direction {
+            AdjustDirection::Up => items[0],
+            AdjustDirection::Down => items[items.len() - 1],
+        },
+    }
+}
+
+/// Cycle the window mode (`Windowed <-> Borderless <-> Fullscreen`).
+pub fn cycle_window_mode(current: WindowMode, direction: AdjustDirection) -> WindowMode {
+    const MODES: [WindowMode; 3] = [
+        WindowMode::Windowed,
+        WindowMode::Borderless,
+        WindowMode::Fullscreen,
+    ];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Cycle the frame rate limit across [`FRAME_LIMIT_PRESETS`].
+/// Arbitrary custom values step to the nearest higher/lower preset and wrap cleanly.
+pub fn cycle_frame_limit(current: u32, direction: AdjustDirection) -> u32 {
+    if FRAME_LIMIT_PRESETS.contains(&current) {
+        return cycle_in_slice(&FRAME_LIMIT_PRESETS, current, direction);
+    }
+    match direction {
+        AdjustDirection::Up => FRAME_LIMIT_PRESETS
+            .iter()
+            .copied()
+            .find(|&v| v > current)
+            .unwrap_or(FRAME_LIMIT_PRESETS[0]),
+        AdjustDirection::Down => FRAME_LIMIT_PRESETS
+            .iter()
+            .copied()
+            .rfind(|&v| v < current)
+            .unwrap_or(FRAME_LIMIT_PRESETS[FRAME_LIMIT_PRESETS.len() - 1]),
+    }
+}
+
+/// Cycle the spatial upscaling mode (`Bilinear <-> Fsr1`).
+pub fn cycle_upscaling(current: UpscalingMode, direction: AdjustDirection) -> UpscalingMode {
+    const MODES: [UpscalingMode; 2] = [UpscalingMode::Bilinear, UpscalingMode::Fsr1];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Cycle the graphics quality preset (`Low <-> Medium <-> High <-> Ultra`).
+/// `Custom` steps into `Low` on `Up` and `Ultra` on `Down` so cycling never stalls.
+pub fn cycle_preset(current: GraphicsPreset, direction: AdjustDirection) -> GraphicsPreset {
+    const PRESETS: [GraphicsPreset; 4] = [
+        GraphicsPreset::Low,
+        GraphicsPreset::Medium,
+        GraphicsPreset::High,
+        GraphicsPreset::Ultra,
+    ];
+    cycle_in_slice(&PRESETS, current, direction)
+}
+
+/// Cycle the anti-aliasing mode (`Off <-> Fxaa <-> Msaa4x <-> Msaa4xFxaa`).
+pub fn cycle_anti_aliasing(current: AntiAliasing, direction: AdjustDirection) -> AntiAliasing {
+    const MODES: [AntiAliasing; 4] = [
+        AntiAliasing::Off,
+        AntiAliasing::Fxaa,
+        AntiAliasing::Msaa4x,
+        AntiAliasing::Msaa4xFxaa,
+    ];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Cycle the texture filtering mode (`Nearest` through `Anisotropic16x`).
+pub fn cycle_texture_filtering(
+    current: TextureFiltering,
+    direction: AdjustDirection,
+) -> TextureFiltering {
+    const MODES: [TextureFiltering; 6] = [
+        TextureFiltering::Nearest,
+        TextureFiltering::Trilinear,
+        TextureFiltering::Anisotropic2x,
+        TextureFiltering::Anisotropic4x,
+        TextureFiltering::Anisotropic8x,
+        TextureFiltering::Anisotropic16x,
+    ];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Cycle the weather particle detail tier (`Off <-> Low <-> Normal <-> High`).
+pub fn cycle_weather_detail(current: WeatherDetail, direction: AdjustDirection) -> WeatherDetail {
+    const MODES: [WeatherDetail; 4] = [
+        WeatherDetail::Off,
+        WeatherDetail::Low,
+        WeatherDetail::Normal,
+        WeatherDetail::High,
+    ];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Cycle the tonemapping operator (`None <-> Reinhard <-> Aces <-> Agx`).
+pub fn cycle_tonemap(current: TonemapMode, direction: AdjustDirection) -> TonemapMode {
+    const MODES: [TonemapMode; 4] = [
+        TonemapMode::None,
+        TonemapMode::Reinhard,
+        TonemapMode::Aces,
+        TonemapMode::Agx,
+    ];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Cycle the bloom quality tier (`Off <-> Low <-> Medium <-> High`).
+pub fn cycle_bloom(current: BloomQuality, direction: AdjustDirection) -> BloomQuality {
+    const MODES: [BloomQuality; 4] = [
+        BloomQuality::Off,
+        BloomQuality::Low,
+        BloomQuality::Medium,
+        BloomQuality::High,
+    ];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Cycle the vignette intensity preset (`Off <-> Low <-> Medium`).
+pub fn cycle_vignette(current: VignetteQuality, direction: AdjustDirection) -> VignetteQuality {
+    const MODES: [VignetteQuality; 3] = [
+        VignetteQuality::Off,
+        VignetteQuality::Low,
+        VignetteQuality::Medium,
+    ];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Step the shadow distance in blocks by [`SHADOW_DISTANCE_STEP`], clamped to
+/// [`SHADOW_DISTANCE_MIN`, `SHADOW_DISTANCE_MAX`].
+pub fn adjust_shadow_distance(current: u16, direction: AdjustDirection) -> u16 {
+    let base = i32::from(current).clamp(SHADOW_DISTANCE_MIN, SHADOW_DISTANCE_MAX);
+    let delta = match direction {
+        AdjustDirection::Up => SHADOW_DISTANCE_STEP,
+        AdjustDirection::Down => -SHADOW_DISTANCE_STEP,
+    };
+    let _ = DEFAULT_SHADOW_DISTANCE;
+    clamp_shadow_distance(base + delta)
+}
+
+/// Cycle the shadow quality tier (`Off <-> Low <-> Medium <-> High <-> Ultra`).
+pub fn cycle_shadows(current: ShadowQuality, direction: AdjustDirection) -> ShadowQuality {
+    const MODES: [ShadowQuality; 5] = [
+        ShadowQuality::Off,
+        ShadowQuality::Low,
+        ShadowQuality::Medium,
+        ShadowQuality::High,
+        ShadowQuality::Ultra,
+    ];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Cycle the volumetric sunlight quality tier (`Off <-> Low <-> Medium <-> High`).
+pub fn cycle_volumetric_sunlight(
+    current: VolumetricQuality,
+    direction: AdjustDirection,
+) -> VolumetricQuality {
+    const MODES: [VolumetricQuality; 4] = [
+        VolumetricQuality::Off,
+        VolumetricQuality::Low,
+        VolumetricQuality::Medium,
+        VolumetricQuality::High,
+    ];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Cycle the water reflection mode (`Off <-> Sky <-> Ssr <-> SsrHigh`).
+pub fn cycle_water_reflections(
+    current: WaterReflections,
+    direction: AdjustDirection,
+) -> WaterReflections {
+    const MODES: [WaterReflections; 4] = [
+        WaterReflections::Off,
+        WaterReflections::Sky,
+        WaterReflections::Ssr,
+        WaterReflections::SsrHigh,
+    ];
+    cycle_in_slice(&MODES, current, direction)
+}
+
+/// Cycle the target display resolution across `available`, falling back to
+/// [`Resolution::Native`] when `available` is empty or `current` is missing.
+pub fn cycle_resolution(
+    current: Resolution,
+    available: &[Resolution],
+    direction: AdjustDirection,
+) -> Resolution {
+    if available.is_empty() {
+        return Resolution::Native;
+    }
+    cycle_in_slice(available, current, direction)
 }
 
 /// Verdict on a key pressed while capturing a rebind.
@@ -1260,6 +1881,12 @@ mod tests {
     fn render_distance_steps_by_two_chunks_and_clamps_both_directions() {
         assert_eq!(adjust_render_distance(16, AdjustDirection::Up), 18);
         assert_eq!(adjust_render_distance(16, AdjustDirection::Down), 14);
+        assert_eq!(adjust_render_distance(30, AdjustDirection::Up), 32);
+        assert_eq!(adjust_render_distance(32, AdjustDirection::Down), 30);
+        assert_eq!(adjust_render_distance(32, AdjustDirection::Up), 36);
+        assert_eq!(adjust_render_distance(36, AdjustDirection::Down), 32);
+        assert_eq!(adjust_render_distance(60, AdjustDirection::Up), 64);
+        assert_eq!(adjust_render_distance(64, AdjustDirection::Down), 60);
         assert_eq!(
             adjust_render_distance(RENDER_DISTANCE_MAX - 1, AdjustDirection::Up),
             RENDER_DISTANCE_MAX,
@@ -1456,7 +2083,10 @@ mod tests {
             );
 
             // Row & stepper hit-tests
-            for (idx, &row) in cat.rows().iter().enumerate() {
+            for (idx, &row) in category_rows_for(cat, GraphicsSubTab::Display)
+                .iter()
+                .enumerate()
+            {
                 let r = category_row_rect(SW, SH, cat, idx).unwrap();
                 assert_eq!(
                     hovered_settings_target((r.0 + 12.0, r.1 + r.3 * 0.5), SW, SH, cat),
@@ -1499,6 +2129,9 @@ mod tests {
             MenuRow::RenderDistance,
             MenuRow::MouseSensitivity,
             MenuRow::Volume,
+            MenuRow::RenderScale,
+            MenuRow::Sharpness,
+            MenuRow::Gamma,
             MenuRow::Fullscreen,
         ] {
             let f = stepped_fraction(row, &defaults);
@@ -1507,5 +2140,513 @@ mod tests {
                 "{row:?} fraction out of range: {f}"
             );
         }
+    }
+
+    fn rects_overlap(a: Rect, b: Rect) -> bool {
+        a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
+    }
+
+    #[test]
+    fn graphics_sub_tabs_partition_rows_and_switch_cleanly() {
+        assert_eq!(
+            GraphicsSubTab::ALL,
+            [
+                GraphicsSubTab::Display,
+                GraphicsSubTab::Quality,
+                GraphicsSubTab::Shaders,
+                GraphicsSubTab::PostFx
+            ]
+        );
+        assert_eq!(GraphicsSubTab::Display.label(), "Display");
+        assert_eq!(GraphicsSubTab::Quality.label(), "Quality");
+        assert_eq!(GraphicsSubTab::Shaders.label(), "Shaders");
+        assert_eq!(GraphicsSubTab::PostFx.label(), "Post-FX");
+
+        assert_eq!(GraphicsSubTab::Display.next(), GraphicsSubTab::Quality);
+        assert_eq!(GraphicsSubTab::Quality.next(), GraphicsSubTab::Shaders);
+        assert_eq!(GraphicsSubTab::Shaders.next(), GraphicsSubTab::PostFx);
+        assert_eq!(GraphicsSubTab::PostFx.next(), GraphicsSubTab::Display);
+        assert_eq!(GraphicsSubTab::Display.prev(), GraphicsSubTab::PostFx);
+        assert_eq!(GraphicsSubTab::Quality.prev(), GraphicsSubTab::Display);
+        assert_eq!(GraphicsSubTab::Shaders.prev(), GraphicsSubTab::Quality);
+        assert_eq!(GraphicsSubTab::PostFx.prev(), GraphicsSubTab::Shaders);
+
+        assert_eq!(GraphicsSubTab::Display.rows().len(), 7);
+        assert_eq!(GraphicsSubTab::Quality.rows().len(), 7);
+        assert_eq!(GraphicsSubTab::Shaders.rows().len(), 7);
+        assert_eq!(GraphicsSubTab::PostFx.rows().len(), 6);
+
+        let mut menu = SettingsMenu::new();
+        assert_eq!(menu.graphics_sub_tab, GraphicsSubTab::Display);
+        menu.open();
+        menu.begin_rebind(BindAction::Forward);
+        // Same sub-tab is a no-op.
+        menu.set_graphics_sub_tab(GraphicsSubTab::Display);
+        assert_eq!(menu.awaiting_action(), Some(BindAction::Forward));
+        // Switching sub-tabs cancels keybind capture.
+        menu.set_graphics_sub_tab(GraphicsSubTab::Quality);
+        assert_eq!(menu.graphics_sub_tab, GraphicsSubTab::Quality);
+        assert_eq!(menu.awaiting_action(), None);
+        assert!(menu.is_open());
+    }
+
+    #[test]
+    fn row_classification_matches_sliders_cycles_and_toggles() {
+        let stepped = [
+            MenuRow::MouseSensitivity,
+            MenuRow::Fov,
+            MenuRow::RenderDistance,
+            MenuRow::Volume,
+            MenuRow::RenderScale,
+            MenuRow::Sharpness,
+            MenuRow::Gamma,
+            MenuRow::ShadowDistance,
+        ];
+        let cycled = [
+            MenuRow::WindowMode,
+            MenuRow::Resolution,
+            MenuRow::FrameLimit,
+            MenuRow::Upscaling,
+            MenuRow::GraphicsPreset,
+            MenuRow::AntiAliasing,
+            MenuRow::TextureFiltering,
+            MenuRow::WeatherDetail,
+            MenuRow::Tonemap,
+            MenuRow::Bloom,
+            MenuRow::Vignette,
+            MenuRow::Shadows,
+            MenuRow::VolumetricSunlight,
+            MenuRow::WaterReflections,
+        ];
+        let toggled = [
+            MenuRow::Fullscreen,
+            MenuRow::Vsync,
+            MenuRow::SmoothLighting,
+            MenuRow::Fog,
+            MenuRow::Hdr,
+            MenuRow::DynamicSunlight,
+            MenuRow::SoftShadows,
+            MenuRow::ContactShadows,
+        ];
+
+        for row in stepped {
+            assert!(is_stepped_row(row), "{row:?} should be stepped");
+            assert!(!is_cycle_row(row), "{row:?} should not be cycle");
+            assert!(!is_toggle_row(row), "{row:?} should not be toggle");
+        }
+        for row in cycled {
+            assert!(!is_stepped_row(row), "{row:?} should not be stepped");
+            assert!(is_cycle_row(row), "{row:?} should be cycle");
+            assert!(!is_toggle_row(row), "{row:?} should not be toggle");
+        }
+        for row in toggled {
+            assert!(!is_stepped_row(row), "{row:?} should not be stepped");
+            assert!(!is_cycle_row(row), "{row:?} should not be cycle");
+            assert!(is_toggle_row(row), "{row:?} should be toggle");
+        }
+        for row in [
+            MenuRow::Bind(BindAction::Forward),
+            MenuRow::Packs,
+            MenuRow::Close,
+        ] {
+            assert!(!is_stepped_row(row));
+            assert!(!is_cycle_row(row));
+            assert!(!is_toggle_row(row));
+        }
+    }
+
+    #[test]
+    fn all_sub_tabs_and_categories_fit_inside_720p_with_disjoint_widgets_and_hit_testing() {
+        let mut cases: Vec<(SettingsCategory, GraphicsSubTab)> = GraphicsSubTab::ALL
+            .into_iter()
+            .map(|sub| (SettingsCategory::Graphics, sub))
+            .collect();
+        cases.push((SettingsCategory::Controls, GraphicsSubTab::Display));
+        cases.push((SettingsCategory::Audio, GraphicsSubTab::Display));
+        cases.push((SettingsCategory::Packs, GraphicsSubTab::Display));
+
+        for (cat, sub) in cases {
+            let panel = settings_panel_rect_for(SW, SH, cat, sub);
+            assert!(panel.0 >= 0.0 && panel.1 >= 0.0, "{cat:?}/{sub:?}");
+            assert!(
+                panel.1 + panel.3 <= SH as f32 && panel.1 + panel.3 < 640.0,
+                "{cat:?}/{sub:?} bottom {} exceeds budget",
+                panel.1 + panel.3
+            );
+
+            let mut interactive_rects: Vec<Rect> = Vec::new();
+            for tab in SettingsCategory::ALL {
+                let r = tab_rect(SW, SH, tab);
+                assert_eq!(
+                    hovered_settings_target_for(
+                        (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5),
+                        SW,
+                        SH,
+                        cat,
+                        sub
+                    ),
+                    Some(SettingsTarget::Tab(tab))
+                );
+                interactive_rects.push(r);
+            }
+
+            if cat == SettingsCategory::Graphics {
+                for st in GraphicsSubTab::ALL {
+                    let r = sub_tab_rect(SW, SH, st);
+                    assert_eq!(
+                        hovered_settings_target_for(
+                            (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5),
+                            SW,
+                            SH,
+                            cat,
+                            sub
+                        ),
+                        Some(SettingsTarget::SubTab(st))
+                    );
+                    interactive_rects.push(r);
+                }
+            } else {
+                // Sub-tabs do not hit on non-Graphics categories.
+                let r = sub_tab_rect(SW, SH, GraphicsSubTab::Display);
+                assert!(!matches!(
+                    hovered_settings_target_for(
+                        (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5),
+                        SW,
+                        SH,
+                        cat,
+                        sub
+                    ),
+                    Some(SettingsTarget::SubTab(_))
+                ));
+            }
+
+            let rows = category_rows_for(cat, sub);
+            for (idx, &row) in rows.iter().enumerate() {
+                assert!(!row.label().is_empty(), "{row:?} must have label");
+                let r = category_row_rect_for(SW, SH, cat, sub, idx).unwrap();
+                interactive_rects.push(r);
+
+                assert_eq!(
+                    hovered_settings_target_for((r.0 + 12.0, r.1 + r.3 * 0.5), SW, SH, cat, sub),
+                    Some(SettingsTarget::Row(row))
+                );
+
+                if is_stepped_row(row) || is_cycle_row(row) {
+                    let down = step_down_rect(r);
+                    let up = step_up_rect(r);
+                    assert!(!rects_overlap(down, up));
+                    assert!(down.0 >= r.0 && up.0 + up.2 <= r.0 + r.2);
+                    assert_eq!(
+                        hovered_settings_target_for(
+                            (down.0 + down.2 * 0.5, down.1 + down.3 * 0.5),
+                            SW,
+                            SH,
+                            cat,
+                            sub
+                        ),
+                        Some(SettingsTarget::StepDown(row))
+                    );
+                    assert_eq!(
+                        hovered_settings_target_for(
+                            (up.0 + up.2 * 0.5, up.1 + up.3 * 0.5),
+                            SW,
+                            SH,
+                            cat,
+                            sub
+                        ),
+                        Some(SettingsTarget::StepUp(row))
+                    );
+                }
+            }
+
+            let notice = notice_rect_for(SW, SH, cat, sub);
+            interactive_rects.push(notice);
+
+            let close = close_button_rect_for(SW, SH, cat, sub);
+            assert_eq!(
+                hovered_settings_target_for(
+                    (close.0 + close.2 * 0.5, close.1 + close.3 * 0.5),
+                    SW,
+                    SH,
+                    cat,
+                    sub
+                ),
+                Some(SettingsTarget::Row(MenuRow::Close))
+            );
+            interactive_rects.push(close);
+
+            for (i, &a) in interactive_rects.iter().enumerate() {
+                assert!(
+                    panel.0 <= a.0
+                        && a.0 + a.2 <= panel.0 + panel.2
+                        && panel.1 <= a.1
+                        && a.1 + a.3 <= panel.1 + panel.3,
+                    "{cat:?}/{sub:?} widget {i} {a:?} outside panel {panel:?}"
+                );
+                for (j, &b) in interactive_rects.iter().enumerate().skip(i + 1) {
+                    assert!(
+                        !rects_overlap(a, b),
+                        "{cat:?}/{sub:?} widgets {i} ({a:?}) and {j} ({b:?}) overlap"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_adjusters_step_and_clamp_accurately() {
+        use crate::settings::{
+            GAMMA_MAX, GAMMA_MIN, RENDER_SCALE_MAX, RENDER_SCALE_MIN, SHARPNESS_MAX, SHARPNESS_MIN,
+        };
+
+        assert_eq!(adjust_render_scale(100, AdjustDirection::Up), 105);
+        assert_eq!(adjust_render_scale(100, AdjustDirection::Down), 95);
+        assert_eq!(
+            adjust_render_scale(RENDER_SCALE_MAX as u16, AdjustDirection::Up),
+            RENDER_SCALE_MAX as u16
+        );
+        assert_eq!(
+            adjust_render_scale(RENDER_SCALE_MIN as u16, AdjustDirection::Down),
+            RENDER_SCALE_MIN as u16
+        );
+
+        assert_eq!(
+            adjust_sharpness(0, AdjustDirection::Down),
+            SHARPNESS_MIN as u8
+        );
+        assert_eq!(adjust_sharpness(0, AdjustDirection::Up), 5);
+        assert_eq!(
+            adjust_sharpness(100, AdjustDirection::Up),
+            SHARPNESS_MAX as u8
+        );
+        assert_eq!(adjust_sharpness(100, AdjustDirection::Down), 95);
+
+        assert_eq!(adjust_gamma(1.0, AdjustDirection::Up), 1.05);
+        assert_eq!(adjust_gamma(1.0, AdjustDirection::Down), 0.95);
+        assert_eq!(
+            adjust_gamma(GAMMA_MAX as f32, AdjustDirection::Up),
+            GAMMA_MAX as f32
+        );
+        assert_eq!(
+            adjust_gamma(GAMMA_MIN as f32, AdjustDirection::Down),
+            GAMMA_MIN as f32
+        );
+
+        // Multi-step walk from min to max and back should stay drift-free.
+        let mut g = GAMMA_MIN as f32;
+        for _ in 0..16 {
+            g = adjust_gamma(g, AdjustDirection::Up);
+        }
+        assert!((g - GAMMA_MAX as f32).abs() < 1e-5, "ended at {g}");
+        for _ in 0..16 {
+            g = adjust_gamma(g, AdjustDirection::Down);
+        }
+        assert!((g - GAMMA_MIN as f32).abs() < 1e-5, "returned to {g}");
+    }
+
+    #[test]
+    fn cycle_helpers_wrap_in_both_directions() {
+        use crate::settings::{
+            AntiAliasing, BloomQuality, GraphicsPreset, Resolution, TextureFiltering, TonemapMode,
+            UpscalingMode, VignetteQuality, WeatherDetail, WindowMode, FRAME_LIMIT_PRESETS,
+        };
+
+        assert_eq!(
+            cycle_window_mode(WindowMode::Windowed, AdjustDirection::Up),
+            WindowMode::Borderless
+        );
+        assert_eq!(
+            cycle_window_mode(WindowMode::Fullscreen, AdjustDirection::Up),
+            WindowMode::Windowed
+        );
+        assert_eq!(
+            cycle_window_mode(WindowMode::Windowed, AdjustDirection::Down),
+            WindowMode::Fullscreen
+        );
+
+        assert_eq!(
+            cycle_frame_limit(FRAME_LIMIT_PRESETS[0], AdjustDirection::Down),
+            *FRAME_LIMIT_PRESETS.last().unwrap()
+        );
+        assert_eq!(
+            cycle_frame_limit(*FRAME_LIMIT_PRESETS.last().unwrap(), AdjustDirection::Up),
+            FRAME_LIMIT_PRESETS[0]
+        );
+        assert_eq!(cycle_frame_limit(60, AdjustDirection::Up), 90);
+        assert_eq!(cycle_frame_limit(60, AdjustDirection::Down), 30);
+        assert_eq!(cycle_frame_limit(75, AdjustDirection::Up), 90);
+        assert_eq!(cycle_frame_limit(75, AdjustDirection::Down), 60);
+
+        assert_eq!(
+            cycle_upscaling(UpscalingMode::Bilinear, AdjustDirection::Up),
+            UpscalingMode::Fsr1
+        );
+        assert_eq!(
+            cycle_upscaling(UpscalingMode::Fsr1, AdjustDirection::Up),
+            UpscalingMode::Bilinear
+        );
+        assert_eq!(
+            cycle_upscaling(UpscalingMode::Bilinear, AdjustDirection::Down),
+            UpscalingMode::Fsr1
+        );
+
+        assert_eq!(
+            cycle_preset(GraphicsPreset::Custom, AdjustDirection::Up),
+            GraphicsPreset::Low
+        );
+        assert_eq!(
+            cycle_preset(GraphicsPreset::Custom, AdjustDirection::Down),
+            GraphicsPreset::Ultra
+        );
+        assert_eq!(
+            cycle_preset(GraphicsPreset::Ultra, AdjustDirection::Up),
+            GraphicsPreset::Low
+        );
+        assert_eq!(
+            cycle_preset(GraphicsPreset::Low, AdjustDirection::Down),
+            GraphicsPreset::Ultra
+        );
+
+        assert_eq!(
+            cycle_anti_aliasing(AntiAliasing::Off, AdjustDirection::Down),
+            AntiAliasing::Msaa4xFxaa
+        );
+        assert_eq!(
+            cycle_anti_aliasing(AntiAliasing::Msaa4xFxaa, AdjustDirection::Up),
+            AntiAliasing::Off
+        );
+
+        assert_eq!(
+            cycle_texture_filtering(TextureFiltering::Nearest, AdjustDirection::Down),
+            TextureFiltering::Anisotropic16x
+        );
+        assert_eq!(
+            cycle_texture_filtering(TextureFiltering::Anisotropic16x, AdjustDirection::Up),
+            TextureFiltering::Nearest
+        );
+
+        assert_eq!(
+            cycle_weather_detail(WeatherDetail::Off, AdjustDirection::Down),
+            WeatherDetail::High
+        );
+        assert_eq!(
+            cycle_weather_detail(WeatherDetail::High, AdjustDirection::Up),
+            WeatherDetail::Off
+        );
+
+        assert_eq!(
+            cycle_tonemap(TonemapMode::None, AdjustDirection::Down),
+            TonemapMode::Agx
+        );
+        assert_eq!(
+            cycle_tonemap(TonemapMode::Agx, AdjustDirection::Up),
+            TonemapMode::None
+        );
+
+        assert_eq!(
+            cycle_bloom(BloomQuality::Off, AdjustDirection::Down),
+            BloomQuality::High
+        );
+        assert_eq!(
+            cycle_bloom(BloomQuality::High, AdjustDirection::Up),
+            BloomQuality::Off
+        );
+
+        assert_eq!(
+            cycle_vignette(VignetteQuality::Off, AdjustDirection::Down),
+            VignetteQuality::Medium
+        );
+        assert_eq!(
+            cycle_vignette(VignetteQuality::Medium, AdjustDirection::Up),
+            VignetteQuality::Off
+        );
+
+        let res_list = [
+            Resolution::Native,
+            Resolution::Custom {
+                width: 1280,
+                height: 720,
+            },
+            Resolution::Custom {
+                width: 1920,
+                height: 1080,
+            },
+        ];
+        assert_eq!(
+            cycle_resolution(Resolution::Native, &res_list, AdjustDirection::Up),
+            res_list[1]
+        );
+        assert_eq!(
+            cycle_resolution(Resolution::Native, &res_list, AdjustDirection::Down),
+            res_list[2]
+        );
+        assert_eq!(
+            cycle_resolution(res_list[2], &res_list, AdjustDirection::Up),
+            Resolution::Native
+        );
+        assert_eq!(
+            cycle_resolution(
+                Resolution::Custom {
+                    width: 800,
+                    height: 600
+                },
+                &res_list,
+                AdjustDirection::Up
+            ),
+            Resolution::Native
+        );
+        assert_eq!(
+            cycle_resolution(Resolution::Native, &[], AdjustDirection::Up),
+            Resolution::Native
+        );
+    }
+
+    #[test]
+    fn shaders_sub_tab_adjust_and_cycle_helpers() {
+        assert_eq!(clamp_shadow_distance(10), SHADOW_DISTANCE_MIN as u16);
+        assert_eq!(clamp_shadow_distance(999), SHADOW_DISTANCE_MAX as u16);
+        assert_eq!(
+            adjust_shadow_distance(128, AdjustDirection::Up),
+            128 + SHADOW_DISTANCE_STEP as u16
+        );
+        assert_eq!(
+            adjust_shadow_distance(64, AdjustDirection::Down),
+            SHADOW_DISTANCE_MIN as u16
+        );
+        assert_eq!(
+            adjust_shadow_distance(256, AdjustDirection::Up),
+            SHADOW_DISTANCE_MAX as u16
+        );
+
+        assert_eq!(
+            cycle_shadows(ShadowQuality::Off, AdjustDirection::Up),
+            ShadowQuality::Low
+        );
+        assert_eq!(
+            cycle_shadows(ShadowQuality::Ultra, AdjustDirection::Up),
+            ShadowQuality::Off
+        );
+        assert_eq!(
+            cycle_shadows(ShadowQuality::Off, AdjustDirection::Down),
+            ShadowQuality::Ultra
+        );
+
+        assert_eq!(
+            cycle_volumetric_sunlight(VolumetricQuality::Off, AdjustDirection::Up),
+            VolumetricQuality::Low
+        );
+        assert_eq!(
+            cycle_volumetric_sunlight(VolumetricQuality::High, AdjustDirection::Up),
+            VolumetricQuality::Off
+        );
+
+        assert_eq!(
+            cycle_water_reflections(WaterReflections::Off, AdjustDirection::Up),
+            WaterReflections::Sky
+        );
+        assert_eq!(
+            cycle_water_reflections(WaterReflections::SsrHigh, AdjustDirection::Up),
+            WaterReflections::Off
+        );
     }
 }

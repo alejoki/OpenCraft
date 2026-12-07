@@ -17,10 +17,13 @@
 //! `opencraft-core` for neutral math and never depends on the game crate.
 
 pub mod buffer;
+pub mod config;
 pub mod context;
 pub mod mesh;
 pub mod model;
 pub mod pipeline;
+pub mod post;
+pub mod shadow;
 pub mod sky;
 pub mod texture;
 pub mod weather;

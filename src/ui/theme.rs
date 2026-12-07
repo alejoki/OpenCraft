@@ -359,6 +359,43 @@ pub fn push_tab(quads: &mut Vec<Quad>, rect: Rect, active: bool, hovered: bool) 
     }
 }
 
+/// Draws a recessed voxel value pill for discrete `< Value >` cycle controls.
+pub fn push_cycle_pill(quads: &mut Vec<Quad>, rect: Rect, enabled: bool, hovered: bool) {
+    let Some((x, y, w, h)) = valid_rect(rect) else {
+        return;
+    };
+    let border = if !enabled {
+        BTN_BORDER
+    } else if hovered {
+        PANEL_BORDER_LIGHT
+    } else {
+        INPUT_BORDER
+    };
+    push_quad(quads, (x, y, w, h), border);
+    let ix = x + 1.0;
+    let iy = y + 1.0;
+    let iw = (w - 2.0).max(0.0);
+    let ih = (h - 2.0).max(0.0);
+    let fill = if !enabled {
+        TOGGLE_OFF_BG
+    } else if hovered {
+        INPUT_HOVER_BG
+    } else {
+        INPUT_BG
+    };
+    push_quad(quads, (ix, iy, iw, ih), fill);
+    if ih > 4.0 && iw > 4.0 {
+        push_quad(quads, (ix, iy, iw, 2.0), INPUT_INNER_SHADOW);
+        if enabled {
+            push_quad(
+                quads,
+                (ix, iy + ih - 2.0, iw, 2.0),
+                if hovered { EMERALD } else { EMERALD_DIM },
+            );
+        }
+    }
+}
+
 /// Draws a recessed voxel text-input field.
 pub fn push_input_field(quads: &mut Vec<Quad>, rect: Rect, focused: bool, hovered: bool) {
     let Some((x, y, w, h)) = valid_rect(rect) else {
@@ -1016,6 +1053,8 @@ mod tests {
             true,
         );
         push_tab(&mut quads, (120.0, 190.0, 90.0, 30.0), true, false);
+        push_cycle_pill(&mut quads, (220.0, 190.0, 138.0, 26.0), true, true);
+        push_cycle_pill(&mut quads, (220.0, 220.0, 138.0, 26.0), false, false);
         push_input_field(&mut quads, (120.0, 230.0, 360.0, 34.0), true, false);
         push_slider(&mut quads, (120.0, 275.0, 160.0, 14.0), 0.5, true);
         push_toggle_pill(&mut quads, (300.0, 275.0, 44.0, 22.0), true, false);
@@ -1039,6 +1078,7 @@ mod tests {
         ] {
             push_panel(&mut quads, bad, 40.0, PanelAccent::Slate);
             push_button(&mut quads, bad, ButtonVariant::Standard, false);
+            push_cycle_pill(&mut quads, bad, true, false);
             push_slider(&mut quads, bad, f32::NAN, false);
             push_toggle_pill(&mut quads, bad, false, false);
             push_keycap(&mut quads, bad, false, false);

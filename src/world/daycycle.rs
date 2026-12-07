@@ -592,6 +592,18 @@ pub fn moon_direction(time_of_day: u32) -> Vec3 {
     -sun_direction(time_of_day)
 }
 
+/// Continuous sun direction for a fractional tick phase in `0..DAY_TICKS`.
+pub fn sun_direction_phase(phase: f32) -> Vec3 {
+    let wrapped = phase.rem_euclid(DAY_TICKS as f32);
+    let theta = std::f32::consts::TAU * wrapped / DAY_TICKS as f32;
+    Vec3::new(theta.cos(), theta.sin(), 0.0)
+}
+
+/// Continuous moon direction opposite [`sun_direction_phase`].
+pub fn moon_direction_phase(phase: f32) -> Vec3 {
+    -sun_direction_phase(phase)
+}
+
 /// Smooth 0..1 fade for a body height, saturating outside the horizon band.
 fn horizon_fade(height: f32) -> f32 {
     let x = ((height + HORIZON_FADE_BAND) / (2.0 * HORIZON_FADE_BAND)).clamp(0.0, 1.0);
@@ -1179,6 +1191,19 @@ mod tests {
         assert_vec_close(sun_direction(6_000), Vec3::new(0.0, 1.0, 0.0));
         assert_vec_close(sun_direction(12_000), Vec3::new(-1.0, 0.0, 0.0));
         assert_vec_close(sun_direction(18_000), Vec3::new(0.0, -1.0, 0.0));
+    }
+
+    #[test]
+    fn sun_direction_phase_matches_integer_ticks_and_interpolates_mid_tick() {
+        for t in [0, 3_000, 6_000, 12_000, 18_000, 21_500] {
+            assert_vec_close(sun_direction_phase(t as f32), sun_direction(t));
+            assert_vec_close(moon_direction_phase(t as f32), moon_direction(t));
+        }
+        let s0 = sun_direction_phase(2_000.0);
+        let s_mid = sun_direction_phase(2_000.5);
+        let s1 = sun_direction_phase(2_001.0);
+        let expected_mid = (s0 + s1).normalize();
+        assert_vec_close(s_mid, expected_mid);
     }
 
     #[test]

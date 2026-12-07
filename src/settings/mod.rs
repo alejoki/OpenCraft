@@ -4,6 +4,10 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+pub use opencraft_gfx::config::{
+    AntiAliasing, BloomQuality, GraphicsConfig, ShadowQuality, TextureFiltering, TonemapMode,
+    UpscalingMode, VignetteQuality, VolumetricQuality, WaterReflections, WeatherDetail,
+};
 use winit::keyboard::KeyCode;
 
 /// Default settings file path, for S04's wiring to use.
@@ -25,7 +29,7 @@ pub const FOV_MAX: f64 = 120.0;
 /// `WorldManager`'s own clamp so settings and streaming agree exactly.
 pub const RENDER_DISTANCE_MIN: i32 = 4;
 /// Inclusive upper bound for `video.render_distance` in chunks.
-pub const RENDER_DISTANCE_MAX: i32 = 36;
+pub const RENDER_DISTANCE_MAX: i32 = 64;
 /// The default render distance in chunks: the fresh-world value.
 pub const DEFAULT_RENDER_DISTANCE: i32 = 16;
 /// Inclusive lower bound for `audio.volume` in percent: values below this
@@ -39,6 +43,204 @@ pub const VOLUME_MAX: i32 = 100;
 pub const VOLUME_STEP: i32 = 10;
 /// The default volume in percent: a default save omits the `[audio]` section.
 pub const DEFAULT_VOLUME: u8 = 100;
+/// Inclusive lower bound for `video.render_scale` in percent.
+pub const RENDER_SCALE_MIN: i32 = 50;
+/// Inclusive upper bound for `video.render_scale` in percent.
+pub const RENDER_SCALE_MAX: i32 = 200;
+/// Menu adjustment granularity for `video.render_scale` in percent.
+pub const RENDER_SCALE_STEP: i32 = 5;
+/// Default render scale in percent: 100% (native scaled resolution).
+pub const DEFAULT_RENDER_SCALE_PCT: u16 = 100;
+/// Inclusive lower bound for `post_processing.sharpness` in percent.
+pub const SHARPNESS_MIN: i32 = 0;
+/// Inclusive upper bound for `post_processing.sharpness` in percent.
+pub const SHARPNESS_MAX: i32 = 100;
+/// Menu adjustment granularity for `post_processing.sharpness` in percent.
+pub const SHARPNESS_STEP: i32 = 5;
+/// Default sharpening strength in percent (RCAS off).
+pub const DEFAULT_SHARPNESS_PCT: u8 = 0;
+/// Inclusive lower bound for `post_processing.gamma`.
+pub const GAMMA_MIN: f64 = 0.70;
+/// Inclusive upper bound for `post_processing.gamma`.
+pub const GAMMA_MAX: f64 = 1.50;
+/// Menu adjustment granularity for `post_processing.gamma`.
+pub const GAMMA_STEP: f32 = 0.05;
+/// Default display gamma adjustment (`1.0`).
+pub const DEFAULT_GAMMA: f32 = 1.0;
+/// Inclusive lower bound for `shaders.shadow_distance` in blocks.
+pub const SHADOW_DISTANCE_MIN: i32 = 64;
+/// Inclusive upper bound for `shaders.shadow_distance` in blocks.
+pub const SHADOW_DISTANCE_MAX: i32 = 256;
+/// Menu adjustment granularity for `shaders.shadow_distance` in blocks.
+pub const SHADOW_DISTANCE_STEP: i32 = 16;
+/// Default shadow distance in blocks (`128`).
+pub const DEFAULT_SHADOW_DISTANCE: u16 = 128;
+/// Frame rate limit presets in FPS (`0` means Unlimited).
+pub const FRAME_LIMIT_PRESETS: [u32; 8] = [0, 30, 60, 90, 120, 144, 165, 240];
+/// Standard 16:9 display resolution presets.
+pub const STANDARD_RESOLUTIONS: [(u32, u32); 5] = [
+    (1280, 720),
+    (1600, 900),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+];
+
+const FRAME_LIMIT_MIN: i32 = 0;
+const FRAME_LIMIT_MAX: i32 = 1000;
+const RESOLUTION_MIN: i32 = 1;
+const RESOLUTION_MAX: i32 = 16_384;
+
+/// Presentation mode for the application window.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum WindowMode {
+    #[default]
+    Windowed,
+    Borderless,
+    Fullscreen,
+}
+
+/// Target display resolution for `Windowed` and `Fullscreen` modes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Resolution {
+    #[default]
+    Native,
+    Custom {
+        width: u32,
+        height: u32,
+    },
+}
+
+/// Quality preset tiers for graphics and post-processing settings.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum GraphicsPreset {
+    Low,
+    Medium,
+    High,
+    Ultra,
+    #[default]
+    Custom,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct PresetSpec {
+    render_distance: i32,
+    render_scale_pct: u16,
+    upscaling: UpscalingMode,
+    sharpness_pct: u8,
+    anti_aliasing: AntiAliasing,
+    texture_filtering: TextureFiltering,
+    hdr: bool,
+    tonemap: TonemapMode,
+    bloom: BloomQuality,
+    vignette: VignetteQuality,
+    smooth_lighting: bool,
+    fog_enabled: bool,
+    weather_detail: WeatherDetail,
+    dynamic_sunlight: bool,
+    shadows: ShadowQuality,
+    shadow_distance: u16,
+    soft_shadows: bool,
+    contact_shadows: bool,
+    volumetric_sunlight: VolumetricQuality,
+    water_reflections: WaterReflections,
+}
+
+impl GraphicsPreset {
+    fn spec(self) -> Option<PresetSpec> {
+        match self {
+            Self::Low => Some(PresetSpec {
+                render_distance: 8,
+                render_scale_pct: 75,
+                upscaling: UpscalingMode::Fsr1,
+                sharpness_pct: 30,
+                anti_aliasing: AntiAliasing::Off,
+                texture_filtering: TextureFiltering::Nearest,
+                hdr: false,
+                tonemap: TonemapMode::None,
+                bloom: BloomQuality::Off,
+                vignette: VignetteQuality::Off,
+                smooth_lighting: false,
+                fog_enabled: true,
+                weather_detail: WeatherDetail::Low,
+                dynamic_sunlight: false,
+                shadows: ShadowQuality::Off,
+                shadow_distance: 64,
+                soft_shadows: false,
+                contact_shadows: false,
+                volumetric_sunlight: VolumetricQuality::Off,
+                water_reflections: WaterReflections::Off,
+            }),
+            Self::Medium => Some(PresetSpec {
+                render_distance: 16,
+                render_scale_pct: 100,
+                upscaling: UpscalingMode::Fsr1,
+                sharpness_pct: 0,
+                anti_aliasing: AntiAliasing::Fxaa,
+                texture_filtering: TextureFiltering::Trilinear,
+                hdr: false,
+                tonemap: TonemapMode::None,
+                bloom: BloomQuality::Off,
+                vignette: VignetteQuality::Off,
+                smooth_lighting: true,
+                fog_enabled: true,
+                weather_detail: WeatherDetail::Normal,
+                dynamic_sunlight: true,
+                shadows: ShadowQuality::Low,
+                shadow_distance: 96,
+                soft_shadows: true,
+                contact_shadows: false,
+                volumetric_sunlight: VolumetricQuality::Off,
+                water_reflections: WaterReflections::Sky,
+            }),
+            Self::High => Some(PresetSpec {
+                render_distance: 24,
+                render_scale_pct: 100,
+                upscaling: UpscalingMode::Fsr1,
+                sharpness_pct: 10,
+                anti_aliasing: AntiAliasing::Msaa4x,
+                texture_filtering: TextureFiltering::Anisotropic8x,
+                hdr: true,
+                tonemap: TonemapMode::Aces,
+                bloom: BloomQuality::Low,
+                vignette: VignetteQuality::Low,
+                smooth_lighting: true,
+                fog_enabled: true,
+                weather_detail: WeatherDetail::Normal,
+                dynamic_sunlight: true,
+                shadows: ShadowQuality::High,
+                shadow_distance: 128,
+                soft_shadows: true,
+                contact_shadows: true,
+                volumetric_sunlight: VolumetricQuality::Medium,
+                water_reflections: WaterReflections::Ssr,
+            }),
+            Self::Ultra => Some(PresetSpec {
+                render_distance: 36,
+                render_scale_pct: 100,
+                upscaling: UpscalingMode::Fsr1,
+                sharpness_pct: 15,
+                anti_aliasing: AntiAliasing::Msaa4xFxaa,
+                texture_filtering: TextureFiltering::Anisotropic16x,
+                hdr: true,
+                tonemap: TonemapMode::Agx,
+                bloom: BloomQuality::Medium,
+                vignette: VignetteQuality::Low,
+                smooth_lighting: true,
+                fog_enabled: true,
+                weather_detail: WeatherDetail::High,
+                dynamic_sunlight: true,
+                shadows: ShadowQuality::Ultra,
+                shadow_distance: 192,
+                soft_shadows: true,
+                contact_shadows: true,
+                volumetric_sunlight: VolumetricQuality::High,
+                water_reflections: WaterReflections::SsrHigh,
+            }),
+            Self::Custom => None,
+        }
+    }
+}
 
 /// Player keybind preferences, mirroring `InputState` in
 /// `src/player/physics.rs`: exactly one physical key per action.
@@ -97,6 +299,29 @@ pub struct Settings {
     /// save contains no `[audio]` section at all. Clamped on load; the menu
     /// clamps live adjustments against `VOLUME_MIN`/`VOLUME_MAX`.
     pub volume: u8,
+    pub window_mode: WindowMode,
+    pub resolution: Resolution,
+    pub frame_limit: u32,
+    pub render_scale_pct: u16,
+    pub upscaling: UpscalingMode,
+    pub anti_aliasing: AntiAliasing,
+    pub texture_filtering: TextureFiltering,
+    pub smooth_lighting: bool,
+    pub fog_enabled: bool,
+    pub weather_detail: WeatherDetail,
+    pub hdr: bool,
+    pub tonemap: TonemapMode,
+    pub bloom: BloomQuality,
+    pub sharpness_pct: u8,
+    pub gamma: f32,
+    pub vignette: VignetteQuality,
+    pub dynamic_sunlight: bool,
+    pub shadows: ShadowQuality,
+    pub shadow_distance: u16,
+    pub soft_shadows: bool,
+    pub contact_shadows: bool,
+    pub volumetric_sunlight: VolumetricQuality,
+    pub water_reflections: WaterReflections,
 }
 
 impl Default for Settings {
@@ -110,6 +335,29 @@ impl Default for Settings {
             vsync: false,
             pack_stack: Vec::new(),
             volume: DEFAULT_VOLUME,
+            window_mode: WindowMode::Windowed,
+            resolution: Resolution::Native,
+            frame_limit: 0,
+            render_scale_pct: DEFAULT_RENDER_SCALE_PCT,
+            upscaling: UpscalingMode::Fsr1,
+            anti_aliasing: AntiAliasing::Off,
+            texture_filtering: TextureFiltering::Nearest,
+            smooth_lighting: true,
+            fog_enabled: true,
+            weather_detail: WeatherDetail::Normal,
+            hdr: false,
+            tonemap: TonemapMode::None,
+            bloom: BloomQuality::Off,
+            sharpness_pct: DEFAULT_SHARPNESS_PCT,
+            gamma: DEFAULT_GAMMA,
+            vignette: VignetteQuality::Off,
+            dynamic_sunlight: false,
+            shadows: ShadowQuality::Off,
+            shadow_distance: DEFAULT_SHADOW_DISTANCE,
+            soft_shadows: true,
+            contact_shadows: false,
+            volumetric_sunlight: VolumetricQuality::Off,
+            water_reflections: WaterReflections::Off,
         }
     }
 }
@@ -174,6 +422,104 @@ fn preserve_unparseable_settings(path: &Path) -> std::io::Result<()> {
 }
 
 impl Settings {
+    /// Convert display, quality, and post-processing preferences into a
+    /// game-agnostic [`GraphicsConfig`] clamped to valid bounds.
+    pub fn to_graphics_config(&self) -> GraphicsConfig {
+        GraphicsConfig {
+            render_scale: f32::from(self.render_scale_pct) / 100.0,
+            upscaling: self.upscaling,
+            anti_aliasing: self.anti_aliasing,
+            texture_filtering: self.texture_filtering,
+            hdr: self.hdr,
+            tonemap: self.tonemap,
+            bloom: self.bloom,
+            sharpness: f32::from(self.sharpness_pct) / 100.0,
+            gamma: self.gamma,
+            vignette: self.vignette,
+            smooth_lighting: self.smooth_lighting,
+            fog_enabled: self.fog_enabled,
+            weather_detail: self.weather_detail,
+            dynamic_sunlight: self.dynamic_sunlight,
+            shadows: self.shadows,
+            shadow_distance: self.shadow_distance,
+            soft_shadows: self.soft_shadows,
+            contact_shadows: self.contact_shadows,
+            volumetric_sunlight: self.volumetric_sunlight,
+            water_reflections: self.water_reflections,
+        }
+        .clamped()
+    }
+
+    fn preset_spec(&self) -> PresetSpec {
+        PresetSpec {
+            render_distance: self.render_distance,
+            render_scale_pct: self.render_scale_pct,
+            upscaling: self.upscaling,
+            sharpness_pct: self.sharpness_pct,
+            anti_aliasing: self.anti_aliasing,
+            texture_filtering: self.texture_filtering,
+            hdr: self.hdr,
+            tonemap: self.tonemap,
+            bloom: self.bloom,
+            vignette: self.vignette,
+            smooth_lighting: self.smooth_lighting,
+            fog_enabled: self.fog_enabled,
+            weather_detail: self.weather_detail,
+            dynamic_sunlight: self.dynamic_sunlight,
+            shadows: self.shadows,
+            shadow_distance: self.shadow_distance,
+            soft_shadows: self.soft_shadows,
+            contact_shadows: self.contact_shadows,
+            volumetric_sunlight: self.volumetric_sunlight,
+            water_reflections: self.water_reflections,
+        }
+    }
+
+    /// Apply a quality preset, leaving display preferences (`window_mode`,
+    /// `resolution`, `fullscreen`, `vsync`, `frame_limit`, `fov_degrees`),
+    /// `gamma`, and player preferences untouched. `GraphicsPreset::Custom` is
+    /// a no-op.
+    pub fn apply_preset(&mut self, preset: GraphicsPreset) {
+        let Some(spec) = preset.spec() else {
+            return;
+        };
+        self.render_distance = spec.render_distance;
+        self.render_scale_pct = spec.render_scale_pct;
+        self.upscaling = spec.upscaling;
+        self.sharpness_pct = spec.sharpness_pct;
+        self.anti_aliasing = spec.anti_aliasing;
+        self.texture_filtering = spec.texture_filtering;
+        self.hdr = spec.hdr;
+        self.tonemap = spec.tonemap;
+        self.bloom = spec.bloom;
+        self.vignette = spec.vignette;
+        self.smooth_lighting = spec.smooth_lighting;
+        self.fog_enabled = spec.fog_enabled;
+        self.weather_detail = spec.weather_detail;
+        self.dynamic_sunlight = spec.dynamic_sunlight;
+        self.shadows = spec.shadows;
+        self.shadow_distance = spec.shadow_distance;
+        self.soft_shadows = spec.soft_shadows;
+        self.contact_shadows = spec.contact_shadows;
+        self.volumetric_sunlight = spec.volumetric_sunlight;
+        self.water_reflections = spec.water_reflections;
+    }
+
+    /// Detect whether all preset-controlled fields match `Low`, `Medium`,
+    /// `High`, or `Ultra`, returning `GraphicsPreset::Custom` otherwise.
+    pub fn detected_preset(&self) -> GraphicsPreset {
+        let current = self.preset_spec();
+        [
+            GraphicsPreset::Low,
+            GraphicsPreset::Medium,
+            GraphicsPreset::High,
+            GraphicsPreset::Ultra,
+        ]
+        .into_iter()
+        .find(|preset| preset.spec() == Some(current))
+        .unwrap_or(GraphicsPreset::Custom)
+    }
+
     /// Scan the 7 keybind actions and report one conflict per duplicated
     /// `KeyCode`, listing the actions sharing it. Empty for the defaults.
     pub fn validate_keybinds(&self) -> Vec<KeybindConflict> {
@@ -230,6 +576,49 @@ impl Settings {
     /// hand-edited typo is never destroyed. IO failures bubble as
     /// `std::io::Result`.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let defaults = Settings::default();
+        let (res_w, res_h) = match self.resolution {
+            Resolution::Native => (None, None),
+            Resolution::Custom { width, height } => (Some(width), Some(height)),
+        };
+        let graphics = GraphicsToml {
+            anti_aliasing: (self.anti_aliasing != defaults.anti_aliasing)
+                .then(|| enum_to_str(ANTI_ALIASING_STRINGS, &self.anti_aliasing)),
+            texture_filtering: (self.texture_filtering != defaults.texture_filtering)
+                .then(|| enum_to_str(TEXTURE_FILTERING_STRINGS, &self.texture_filtering)),
+            smooth_lighting: (self.smooth_lighting != defaults.smooth_lighting)
+                .then_some(self.smooth_lighting),
+            fog: (self.fog_enabled != defaults.fog_enabled).then_some(self.fog_enabled),
+            weather_detail: (self.weather_detail != defaults.weather_detail)
+                .then(|| enum_to_str(WEATHER_DETAIL_STRINGS, &self.weather_detail)),
+        };
+        let post_processing = PostProcessingToml {
+            hdr: (self.hdr != defaults.hdr).then_some(self.hdr),
+            tonemap: (self.tonemap != defaults.tonemap)
+                .then(|| enum_to_str(TONEMAP_STRINGS, &self.tonemap)),
+            bloom: (self.bloom != defaults.bloom).then(|| enum_to_str(BLOOM_STRINGS, &self.bloom)),
+            sharpness: (self.sharpness_pct != defaults.sharpness_pct).then_some(self.sharpness_pct),
+            gamma: (self.gamma != defaults.gamma).then(|| f64::from(self.gamma)),
+            vignette: (self.vignette != defaults.vignette)
+                .then(|| enum_to_str(VIGNETTE_STRINGS, &self.vignette)),
+        };
+        let shaders = ShadersToml {
+            dynamic_sunlight: (self.dynamic_sunlight != defaults.dynamic_sunlight)
+                .then_some(self.dynamic_sunlight),
+            shadows: (self.shadows != defaults.shadows)
+                .then(|| enum_to_str(SHADOW_QUALITY_STRINGS, &self.shadows)),
+            shadow_distance: (self.shadow_distance != defaults.shadow_distance)
+                .then_some(self.shadow_distance),
+            soft_shadows: (self.soft_shadows != defaults.soft_shadows)
+                .then_some(self.soft_shadows),
+            contact_shadows: (self.contact_shadows != defaults.contact_shadows)
+                .then_some(self.contact_shadows),
+            volumetric_sunlight: (self.volumetric_sunlight != defaults.volumetric_sunlight)
+                .then(|| enum_to_str(VOLUMETRIC_STRINGS, &self.volumetric_sunlight)),
+            water_reflections: (self.water_reflections != defaults.water_reflections)
+                .then(|| enum_to_str(WATER_REFLECTIONS_STRINGS, &self.water_reflections)),
+        };
+
         let mirror = SettingsToml {
             keybinds: KeybindsToml {
                 forward: keybind_string(self.keybinds.forward, "forward"),
@@ -246,9 +635,21 @@ impl Settings {
             video: VideoToml {
                 fov: f64::from(self.fov_degrees),
                 render_distance: self.render_distance,
-                fullscreen: self.fullscreen,
+                fullscreen: self.window_mode != WindowMode::Windowed,
                 vsync: self.vsync,
+                window_mode: (self.window_mode != defaults.window_mode)
+                    .then(|| enum_to_str(WINDOW_MODE_STRINGS, &self.window_mode)),
+                resolution_width: res_w,
+                resolution_height: res_h,
+                frame_limit: (self.frame_limit != defaults.frame_limit).then_some(self.frame_limit),
+                render_scale: (self.render_scale_pct != defaults.render_scale_pct)
+                    .then_some(self.render_scale_pct),
+                upscaling: (self.upscaling != defaults.upscaling)
+                    .then(|| enum_to_str(UPSCALING_STRINGS, &self.upscaling)),
             },
+            graphics: (!graphics.is_empty()).then_some(graphics),
+            post_processing: (!post_processing.is_empty()).then_some(post_processing),
+            shaders: (!shaders.is_empty()).then_some(shaders),
             packs: (!self.pack_stack.is_empty()).then(|| PacksToml {
                 stack: self.pack_stack.clone(),
             }),
@@ -299,6 +700,12 @@ struct SettingsToml {
     mouse: MouseToml,
     video: VideoToml,
     #[serde(skip_serializing_if = "Option::is_none")]
+    graphics: Option<GraphicsToml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    post_processing: Option<PostProcessingToml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shaders: Option<ShadersToml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     packs: Option<PacksToml>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audio: Option<AudioToml>,
@@ -326,6 +733,191 @@ struct VideoToml {
     render_distance: i32,
     fullscreen: bool,
     vsync: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolution_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolution_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    render_scale: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upscaling: Option<&'static str>,
+}
+
+#[derive(serde::Serialize)]
+struct GraphicsToml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anti_aliasing: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    texture_filtering: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    smooth_lighting: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fog: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    weather_detail: Option<&'static str>,
+}
+
+impl GraphicsToml {
+    fn is_empty(&self) -> bool {
+        self.anti_aliasing.is_none()
+            && self.texture_filtering.is_none()
+            && self.smooth_lighting.is_none()
+            && self.fog.is_none()
+            && self.weather_detail.is_none()
+    }
+}
+
+#[derive(serde::Serialize)]
+struct PostProcessingToml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hdr: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tonemap: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bloom: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sharpness: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gamma: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vignette: Option<&'static str>,
+}
+
+impl PostProcessingToml {
+    fn is_empty(&self) -> bool {
+        self.hdr.is_none()
+            && self.tonemap.is_none()
+            && self.bloom.is_none()
+            && self.sharpness.is_none()
+            && self.gamma.is_none()
+            && self.vignette.is_none()
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ShadersToml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dynamic_sunlight: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shadows: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shadow_distance: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    soft_shadows: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contact_shadows: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volumetric_sunlight: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    water_reflections: Option<&'static str>,
+}
+
+impl ShadersToml {
+    fn is_empty(&self) -> bool {
+        self.dynamic_sunlight.is_none()
+            && self.shadows.is_none()
+            && self.shadow_distance.is_none()
+            && self.soft_shadows.is_none()
+            && self.contact_shadows.is_none()
+            && self.volumetric_sunlight.is_none()
+            && self.water_reflections.is_none()
+    }
+}
+
+const WINDOW_MODE_STRINGS: &[(WindowMode, &str)] = &[
+    (WindowMode::Windowed, "windowed"),
+    (WindowMode::Borderless, "borderless"),
+    (WindowMode::Fullscreen, "fullscreen"),
+];
+
+const UPSCALING_STRINGS: &[(UpscalingMode, &str)] = &[
+    (UpscalingMode::Bilinear, "bilinear"),
+    (UpscalingMode::Fsr1, "fsr1"),
+];
+
+const ANTI_ALIASING_STRINGS: &[(AntiAliasing, &str)] = &[
+    (AntiAliasing::Off, "off"),
+    (AntiAliasing::Fxaa, "fxaa"),
+    (AntiAliasing::Msaa4x, "msaa4x"),
+    (AntiAliasing::Msaa4xFxaa, "msaa4x_fxaa"),
+];
+
+const TEXTURE_FILTERING_STRINGS: &[(TextureFiltering, &str)] = &[
+    (TextureFiltering::Nearest, "nearest"),
+    (TextureFiltering::Trilinear, "trilinear"),
+    (TextureFiltering::Anisotropic2x, "anisotropic2x"),
+    (TextureFiltering::Anisotropic4x, "anisotropic4x"),
+    (TextureFiltering::Anisotropic8x, "anisotropic8x"),
+    (TextureFiltering::Anisotropic16x, "anisotropic16x"),
+];
+
+const WEATHER_DETAIL_STRINGS: &[(WeatherDetail, &str)] = &[
+    (WeatherDetail::Off, "off"),
+    (WeatherDetail::Low, "low"),
+    (WeatherDetail::Normal, "normal"),
+    (WeatherDetail::High, "high"),
+];
+
+const TONEMAP_STRINGS: &[(TonemapMode, &str)] = &[
+    (TonemapMode::None, "none"),
+    (TonemapMode::Reinhard, "reinhard"),
+    (TonemapMode::Aces, "aces"),
+    (TonemapMode::Agx, "agx"),
+];
+
+const BLOOM_STRINGS: &[(BloomQuality, &str)] = &[
+    (BloomQuality::Off, "off"),
+    (BloomQuality::Low, "low"),
+    (BloomQuality::Medium, "medium"),
+    (BloomQuality::High, "high"),
+];
+
+const VIGNETTE_STRINGS: &[(VignetteQuality, &str)] = &[
+    (VignetteQuality::Off, "off"),
+    (VignetteQuality::Low, "low"),
+    (VignetteQuality::Medium, "medium"),
+];
+
+const SHADOW_QUALITY_STRINGS: &[(ShadowQuality, &str)] = &[
+    (ShadowQuality::Off, "off"),
+    (ShadowQuality::Low, "low"),
+    (ShadowQuality::Medium, "medium"),
+    (ShadowQuality::High, "high"),
+    (ShadowQuality::Ultra, "ultra"),
+];
+
+const VOLUMETRIC_STRINGS: &[(VolumetricQuality, &str)] = &[
+    (VolumetricQuality::Off, "off"),
+    (VolumetricQuality::Low, "low"),
+    (VolumetricQuality::Medium, "medium"),
+    (VolumetricQuality::High, "high"),
+];
+
+const WATER_REFLECTIONS_STRINGS: &[(WaterReflections, &str)] = &[
+    (WaterReflections::Off, "off"),
+    (WaterReflections::Sky, "sky"),
+    (WaterReflections::Ssr, "ssr"),
+    (WaterReflections::SsrHigh, "ssr_high"),
+];
+
+fn enum_to_str<T: PartialEq>(table: &[(T, &'static str)], value: &T) -> &'static str {
+    table
+        .iter()
+        .find(|(variant, _)| variant == value)
+        .map(|(_, name)| *name)
+        .unwrap_or("")
+}
+
+fn parse_enum<T: Copy>(table: &[(T, &'static str)], raw: &str) -> Option<T> {
+    let normalized = raw.trim();
+    table
+        .iter()
+        .find(|(_, name)| name.eq_ignore_ascii_case(normalized))
+        .map(|(variant, _)| *variant)
 }
 
 #[derive(serde::Serialize)]
@@ -464,38 +1056,40 @@ pub fn load_with_warnings(path: &Path) -> (Settings, Vec<SettingsWarning>) {
 
     if let Some(video_value) = root.get("video") {
         match video_value.as_table() {
-            Some(table) => {
-                settings.fov_degrees = load_clamped_f32(
-                    table,
-                    "fov",
-                    FOV_MIN,
-                    FOV_MAX,
-                    settings.fov_degrees,
-                    "video.fov",
-                    &mut warnings,
-                );
-                settings.render_distance = load_clamped_i32(
-                    table,
-                    "render_distance",
-                    RENDER_DISTANCE_MIN,
-                    RENDER_DISTANCE_MAX,
-                    settings.render_distance,
-                    "video.render_distance",
-                    &mut warnings,
-                );
-                settings.fullscreen = load_bool(
-                    table,
-                    "fullscreen",
-                    settings.fullscreen,
-                    "video.fullscreen",
-                    &mut warnings,
-                );
-                settings.vsync =
-                    load_bool(table, "vsync", settings.vsync, "video.vsync", &mut warnings);
-            }
+            Some(table) => load_video_section(table, &mut settings, &mut warnings),
             None => warnings.push(SettingsWarning {
                 field: "video".to_string(),
                 reason: format!("expected a table, found {}", video_value.type_str()),
+            }),
+        }
+    }
+
+    if let Some(graphics_value) = root.get("graphics") {
+        match graphics_value.as_table() {
+            Some(table) => load_graphics_section(table, &mut settings, &mut warnings),
+            None => warnings.push(SettingsWarning {
+                field: "graphics".to_string(),
+                reason: format!("expected a table, found {}", graphics_value.type_str()),
+            }),
+        }
+    }
+
+    if let Some(post_value) = root.get("post_processing") {
+        match post_value.as_table() {
+            Some(table) => load_post_processing_section(table, &mut settings, &mut warnings),
+            None => warnings.push(SettingsWarning {
+                field: "post_processing".to_string(),
+                reason: format!("expected a table, found {}", post_value.type_str()),
+            }),
+        }
+    }
+
+    if let Some(shaders_value) = root.get("shaders") {
+        match shaders_value.as_table() {
+            Some(table) => load_shaders_section(table, &mut settings, &mut warnings),
+            None => warnings.push(SettingsWarning {
+                field: "shaders".to_string(),
+                reason: format!("expected a table, found {}", shaders_value.type_str()),
             }),
         }
     }
@@ -590,6 +1184,334 @@ pub fn load_with_warnings(path: &Path) -> (Settings, Vec<SettingsWarning>) {
     (settings, warnings)
 }
 
+/// Extract `[video]` fields, migrating legacy `fullscreen` when `window_mode`
+/// is absent and validating custom `resolution_width`/`resolution_height` pairs.
+fn load_video_section(
+    table: &toml::value::Table,
+    settings: &mut Settings,
+    warnings: &mut Vec<SettingsWarning>,
+) {
+    settings.fov_degrees = load_clamped_f32(
+        table,
+        "fov",
+        FOV_MIN,
+        FOV_MAX,
+        settings.fov_degrees,
+        "video.fov",
+        warnings,
+    );
+    settings.render_distance = load_clamped_i32(
+        table,
+        "render_distance",
+        RENDER_DISTANCE_MIN,
+        RENDER_DISTANCE_MAX,
+        settings.render_distance,
+        "video.render_distance",
+        warnings,
+    );
+    settings.fullscreen = load_bool(
+        table,
+        "fullscreen",
+        settings.fullscreen,
+        "video.fullscreen",
+        warnings,
+    );
+    if table.contains_key("window_mode") {
+        if let Some(mode) = load_optional_enum(
+            table,
+            "window_mode",
+            WINDOW_MODE_STRINGS,
+            "video.window_mode",
+            warnings,
+        ) {
+            settings.window_mode = mode;
+            settings.fullscreen = mode != WindowMode::Windowed;
+        }
+    } else if settings.fullscreen {
+        settings.window_mode = WindowMode::Borderless;
+    }
+
+    let res_w = load_resolution_dim(
+        table,
+        "resolution_width",
+        "video.resolution_width",
+        warnings,
+    );
+    let res_h = load_resolution_dim(
+        table,
+        "resolution_height",
+        "video.resolution_height",
+        warnings,
+    );
+    let has_res_w = table.contains_key("resolution_width");
+    let has_res_h = table.contains_key("resolution_height");
+    if has_res_w && !has_res_h {
+        warnings.push(SettingsWarning {
+            field: "video.resolution_height".to_string(),
+            reason: "missing paired resolution_height for resolution_width".to_string(),
+        });
+    } else if !has_res_w && has_res_h {
+        warnings.push(SettingsWarning {
+            field: "video.resolution_width".to_string(),
+            reason: "missing paired resolution_width for resolution_height".to_string(),
+        });
+    }
+    if let (Some(width), Some(height)) = (res_w, res_h) {
+        settings.resolution = Resolution::Custom { width, height };
+    }
+
+    settings.vsync = load_bool(table, "vsync", settings.vsync, "video.vsync", warnings);
+    settings.frame_limit = load_clamped_i32(
+        table,
+        "frame_limit",
+        FRAME_LIMIT_MIN,
+        FRAME_LIMIT_MAX,
+        settings.frame_limit as i32,
+        "video.frame_limit",
+        warnings,
+    ) as u32;
+    settings.render_scale_pct = load_clamped_i32(
+        table,
+        "render_scale",
+        RENDER_SCALE_MIN,
+        RENDER_SCALE_MAX,
+        i32::from(settings.render_scale_pct),
+        "video.render_scale",
+        warnings,
+    ) as u16;
+    settings.upscaling = load_enum(
+        table,
+        "upscaling",
+        UPSCALING_STRINGS,
+        settings.upscaling,
+        "video.upscaling",
+        warnings,
+    );
+}
+
+/// Extract optional `[graphics]` fields with per-field fallback.
+fn load_graphics_section(
+    table: &toml::value::Table,
+    settings: &mut Settings,
+    warnings: &mut Vec<SettingsWarning>,
+) {
+    settings.anti_aliasing = load_enum(
+        table,
+        "anti_aliasing",
+        ANTI_ALIASING_STRINGS,
+        settings.anti_aliasing,
+        "graphics.anti_aliasing",
+        warnings,
+    );
+    settings.texture_filtering = load_enum(
+        table,
+        "texture_filtering",
+        TEXTURE_FILTERING_STRINGS,
+        settings.texture_filtering,
+        "graphics.texture_filtering",
+        warnings,
+    );
+    settings.smooth_lighting = load_bool(
+        table,
+        "smooth_lighting",
+        settings.smooth_lighting,
+        "graphics.smooth_lighting",
+        warnings,
+    );
+    settings.fog_enabled = load_bool(table, "fog", settings.fog_enabled, "graphics.fog", warnings);
+    settings.weather_detail = load_enum(
+        table,
+        "weather_detail",
+        WEATHER_DETAIL_STRINGS,
+        settings.weather_detail,
+        "graphics.weather_detail",
+        warnings,
+    );
+}
+
+/// Extract optional `[post_processing]` fields with per-field fallback.
+fn load_post_processing_section(
+    table: &toml::value::Table,
+    settings: &mut Settings,
+    warnings: &mut Vec<SettingsWarning>,
+) {
+    settings.hdr = load_bool(table, "hdr", settings.hdr, "post_processing.hdr", warnings);
+    settings.tonemap = load_enum(
+        table,
+        "tonemap",
+        TONEMAP_STRINGS,
+        settings.tonemap,
+        "post_processing.tonemap",
+        warnings,
+    );
+    settings.bloom = load_enum(
+        table,
+        "bloom",
+        BLOOM_STRINGS,
+        settings.bloom,
+        "post_processing.bloom",
+        warnings,
+    );
+    settings.sharpness_pct = load_clamped_i32(
+        table,
+        "sharpness",
+        SHARPNESS_MIN,
+        SHARPNESS_MAX,
+        i32::from(settings.sharpness_pct),
+        "post_processing.sharpness",
+        warnings,
+    ) as u8;
+    settings.gamma = load_clamped_f32(
+        table,
+        "gamma",
+        GAMMA_MIN,
+        GAMMA_MAX,
+        settings.gamma,
+        "post_processing.gamma",
+        warnings,
+    );
+    settings.vignette = load_enum(
+        table,
+        "vignette",
+        VIGNETTE_STRINGS,
+        settings.vignette,
+        "post_processing.vignette",
+        warnings,
+    );
+}
+
+/// Extract optional `[shaders]` fields with per-field fallback.
+fn load_shaders_section(
+    table: &toml::value::Table,
+    settings: &mut Settings,
+    warnings: &mut Vec<SettingsWarning>,
+) {
+    settings.dynamic_sunlight = load_bool(
+        table,
+        "dynamic_sunlight",
+        settings.dynamic_sunlight,
+        "shaders.dynamic_sunlight",
+        warnings,
+    );
+    settings.shadows = load_enum(
+        table,
+        "shadows",
+        SHADOW_QUALITY_STRINGS,
+        settings.shadows,
+        "shaders.shadows",
+        warnings,
+    );
+    settings.shadow_distance = load_clamped_i32(
+        table,
+        "shadow_distance",
+        SHADOW_DISTANCE_MIN,
+        SHADOW_DISTANCE_MAX,
+        i32::from(settings.shadow_distance),
+        "shaders.shadow_distance",
+        warnings,
+    ) as u16;
+    settings.soft_shadows = load_bool(
+        table,
+        "soft_shadows",
+        settings.soft_shadows,
+        "shaders.soft_shadows",
+        warnings,
+    );
+    settings.contact_shadows = load_bool(
+        table,
+        "contact_shadows",
+        settings.contact_shadows,
+        "shaders.contact_shadows",
+        warnings,
+    );
+    settings.volumetric_sunlight = load_enum(
+        table,
+        "volumetric_sunlight",
+        VOLUMETRIC_STRINGS,
+        settings.volumetric_sunlight,
+        "shaders.volumetric_sunlight",
+        warnings,
+    );
+    settings.water_reflections = load_enum(
+        table,
+        "water_reflections",
+        WATER_REFLECTIONS_STRINGS,
+        settings.water_reflections,
+        "shaders.water_reflections",
+        warnings,
+    );
+}
+
+fn load_optional_enum<T: Copy>(
+    table: &toml::value::Table,
+    key: &str,
+    mapping: &[(T, &'static str)],
+    field: &str,
+    warnings: &mut Vec<SettingsWarning>,
+) -> Option<T> {
+    match table.get(key) {
+        None => None,
+        Some(toml::Value::String(s)) => match parse_enum(mapping, s) {
+            Some(v) => Some(v),
+            None => {
+                warnings.push(SettingsWarning {
+                    field: field.to_string(),
+                    reason: format!("unrecognized value '{s}'"),
+                });
+                None
+            }
+        },
+        Some(other) => {
+            warnings.push(SettingsWarning {
+                field: field.to_string(),
+                reason: format!("expected a string, found {}", other.type_str()),
+            });
+            None
+        }
+    }
+}
+
+fn load_enum<T: Copy>(
+    table: &toml::value::Table,
+    key: &str,
+    mapping: &[(T, &'static str)],
+    current: T,
+    field: &str,
+    warnings: &mut Vec<SettingsWarning>,
+) -> T {
+    load_optional_enum(table, key, mapping, field, warnings).unwrap_or(current)
+}
+
+fn load_resolution_dim(
+    table: &toml::value::Table,
+    key: &str,
+    field: &str,
+    warnings: &mut Vec<SettingsWarning>,
+) -> Option<u32> {
+    match table.get(key) {
+        None => None,
+        Some(value) => match value.as_integer() {
+            Some(n) if (i64::from(RESOLUTION_MIN)..=i64::from(RESOLUTION_MAX)).contains(&n) => {
+                Some(n as u32)
+            }
+            Some(n) => {
+                warnings.push(SettingsWarning {
+                    field: field.to_string(),
+                    reason: format!("{n} outside valid range {RESOLUTION_MIN}..={RESOLUTION_MAX}"),
+                });
+                None
+            }
+            None => {
+                warnings.push(SettingsWarning {
+                    field: field.to_string(),
+                    reason: format!("expected an integer, found {}", value.type_str()),
+                });
+                None
+            }
+        },
+    }
+}
+
 /// Extract one keybind action from the `[keybinds]` table into `slot`.
 /// Missing action -> keep default, no warning (partial files are fine).
 /// Unparsable string or wrong type -> that field's default + warning.
@@ -631,7 +1553,13 @@ fn load_clamped_f32(
         None => current,
         Some(value) => match value.as_float() {
             Some(f) => {
-                if f < min {
+                if !f.is_finite() {
+                    warnings.push(SettingsWarning {
+                        field: field.to_string(),
+                        reason: format!("expected a finite float, found {f}"),
+                    });
+                    current
+                } else if f < min {
                     warnings.push(SettingsWarning {
                         field: field.to_string(),
                         reason: format!("{f} below minimum {min}, clamped to {min}"),
@@ -1054,9 +1982,11 @@ vsync = false
             fov_degrees: 90.0,
             render_distance: 24,
             fullscreen: true,
+            window_mode: WindowMode::Borderless,
             vsync: true,
             pack_stack: Vec::new(),
             volume: 60,
+            ..Settings::default()
         };
         original.save(&path).unwrap();
         let (loaded, warnings) = load_with_warnings(&path);
@@ -1585,5 +2515,708 @@ jump_or_up = "KeyW"
         assert!(Settings::default().save(&path).is_err());
         assert!(path.is_dir());
         assert!(!path.with_extension("toml.tmp").exists());
+    }
+
+    #[test]
+    fn default_save_omits_new_sections_and_optional_video_keys() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        Settings::default().save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+
+        for absent in [
+            "[graphics]",
+            "[post_processing]",
+            "window_mode",
+            "resolution_width",
+            "resolution_height",
+            "frame_limit",
+            "render_scale",
+            "upscaling",
+            "anti_aliasing",
+            "texture_filtering",
+            "smooth_lighting",
+            "fog",
+            "weather_detail",
+            "hdr",
+            "tonemap",
+            "bloom",
+            "sharpness",
+            "gamma",
+            "vignette",
+        ] {
+            assert!(
+                !text.contains(absent),
+                "default save must omit `{absent}`:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_default_graphics_display_and_post_processing_round_trip() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let original = Settings {
+            keybinds: Keybinds {
+                jump_or_up: KeyCode::ArrowUp,
+                ..Keybinds::default()
+            },
+            mouse_sensitivity: 0.0045,
+            fov_degrees: 95.0,
+            render_distance: 48,
+            fullscreen: true,
+            vsync: true,
+            pack_stack: vec!["custom-pack".to_string()],
+            volume: 70,
+            window_mode: WindowMode::Fullscreen,
+            resolution: Resolution::Custom {
+                width: 2560,
+                height: 1440,
+            },
+            frame_limit: 144,
+            render_scale_pct: 125,
+            upscaling: UpscalingMode::Bilinear,
+            anti_aliasing: AntiAliasing::Msaa4xFxaa,
+            texture_filtering: TextureFiltering::Anisotropic16x,
+            smooth_lighting: false,
+            fog_enabled: false,
+            weather_detail: WeatherDetail::High,
+            hdr: true,
+            tonemap: TonemapMode::Agx,
+            bloom: BloomQuality::High,
+            sharpness_pct: 45,
+            gamma: 1.25,
+            vignette: VignetteQuality::Medium,
+            ..Settings::default()
+        };
+        original.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[graphics]"), "{text}");
+        assert!(text.contains("[post_processing]"), "{text}");
+        assert!(text.contains("fullscreen = true"), "{text}");
+        assert!(text.contains("window_mode = \"fullscreen\""), "{text}");
+
+        let (loaded, warnings) = load_with_warnings(&path);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(loaded, original);
+    }
+
+    #[test]
+    fn all_enum_variants_round_trip_through_save_and_load() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+
+        for mode in [
+            WindowMode::Windowed,
+            WindowMode::Borderless,
+            WindowMode::Fullscreen,
+        ] {
+            let s = Settings {
+                window_mode: mode,
+                fullscreen: mode != WindowMode::Windowed,
+                ..Settings::default()
+            };
+            s.save(&path).unwrap();
+            let (loaded, warnings) = load_with_warnings(&path);
+            assert!(warnings.is_empty(), "{mode:?}: {warnings:?}");
+            assert_eq!(loaded.window_mode, mode);
+            assert_eq!(loaded.fullscreen, mode != WindowMode::Windowed);
+        }
+
+        for upscaling in [UpscalingMode::Bilinear, UpscalingMode::Fsr1] {
+            let s = Settings {
+                upscaling,
+                ..Settings::default()
+            };
+            s.save(&path).unwrap();
+            let (loaded, warnings) = load_with_warnings(&path);
+            assert!(warnings.is_empty(), "{upscaling:?}: {warnings:?}");
+            assert_eq!(loaded.upscaling, upscaling);
+        }
+
+        for aa in [
+            AntiAliasing::Off,
+            AntiAliasing::Fxaa,
+            AntiAliasing::Msaa4x,
+            AntiAliasing::Msaa4xFxaa,
+        ] {
+            let s = Settings {
+                anti_aliasing: aa,
+                ..Settings::default()
+            };
+            s.save(&path).unwrap();
+            let (loaded, warnings) = load_with_warnings(&path);
+            assert!(warnings.is_empty(), "{aa:?}: {warnings:?}");
+            assert_eq!(loaded.anti_aliasing, aa);
+        }
+
+        for filtering in [
+            TextureFiltering::Nearest,
+            TextureFiltering::Trilinear,
+            TextureFiltering::Anisotropic2x,
+            TextureFiltering::Anisotropic4x,
+            TextureFiltering::Anisotropic8x,
+            TextureFiltering::Anisotropic16x,
+        ] {
+            let s = Settings {
+                texture_filtering: filtering,
+                ..Settings::default()
+            };
+            s.save(&path).unwrap();
+            let (loaded, warnings) = load_with_warnings(&path);
+            assert!(warnings.is_empty(), "{filtering:?}: {warnings:?}");
+            assert_eq!(loaded.texture_filtering, filtering);
+        }
+
+        for weather in [
+            WeatherDetail::Off,
+            WeatherDetail::Low,
+            WeatherDetail::Normal,
+            WeatherDetail::High,
+        ] {
+            let s = Settings {
+                weather_detail: weather,
+                ..Settings::default()
+            };
+            s.save(&path).unwrap();
+            let (loaded, warnings) = load_with_warnings(&path);
+            assert!(warnings.is_empty(), "{weather:?}: {warnings:?}");
+            assert_eq!(loaded.weather_detail, weather);
+        }
+
+        for tonemap in [
+            TonemapMode::None,
+            TonemapMode::Reinhard,
+            TonemapMode::Aces,
+            TonemapMode::Agx,
+        ] {
+            let s = Settings {
+                tonemap,
+                ..Settings::default()
+            };
+            s.save(&path).unwrap();
+            let (loaded, warnings) = load_with_warnings(&path);
+            assert!(warnings.is_empty(), "{tonemap:?}: {warnings:?}");
+            assert_eq!(loaded.tonemap, tonemap);
+        }
+
+        for bloom in [
+            BloomQuality::Off,
+            BloomQuality::Low,
+            BloomQuality::Medium,
+            BloomQuality::High,
+        ] {
+            let s = Settings {
+                bloom,
+                ..Settings::default()
+            };
+            s.save(&path).unwrap();
+            let (loaded, warnings) = load_with_warnings(&path);
+            assert!(warnings.is_empty(), "{bloom:?}: {warnings:?}");
+            assert_eq!(loaded.bloom, bloom);
+        }
+
+        for vignette in [
+            VignetteQuality::Off,
+            VignetteQuality::Low,
+            VignetteQuality::Medium,
+        ] {
+            let s = Settings {
+                vignette,
+                ..Settings::default()
+            };
+            s.save(&path).unwrap();
+            let (loaded, warnings) = load_with_warnings(&path);
+            assert!(warnings.is_empty(), "{vignette:?}: {warnings:?}");
+            assert_eq!(loaded.vignette, vignette);
+        }
+    }
+
+    #[test]
+    fn legacy_fullscreen_migrates_to_borderless_and_save_syncs_fullscreen() {
+        let dir = tempdir().unwrap();
+
+        let legacy_true = write_settings_file(&dir, "[video]\nfullscreen = true\n");
+        let (loaded, warnings) = load_with_warnings(&legacy_true);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(loaded.window_mode, WindowMode::Borderless);
+        assert!(loaded.fullscreen);
+
+        let legacy_false = write_settings_file(&dir, "[video]\nfullscreen = false\n");
+        let (loaded_false, warnings) = load_with_warnings(&legacy_false);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(loaded_false.window_mode, WindowMode::Windowed);
+        assert!(!loaded_false.fullscreen);
+
+        // Saving keeps fullscreen = (window_mode != WindowMode::Windowed) even if
+        // legacy field disagreed in memory.
+        let save_path = dir.path().join("synced.toml");
+        let borderless = Settings {
+            window_mode: WindowMode::Borderless,
+            fullscreen: false,
+            ..Settings::default()
+        };
+        borderless.save(&save_path).unwrap();
+        let text = fs::read_to_string(&save_path).unwrap();
+        assert!(text.contains("fullscreen = true"), "{text}");
+        assert!(text.contains("window_mode = \"borderless\""), "{text}");
+
+        let windowed = Settings {
+            window_mode: WindowMode::Windowed,
+            fullscreen: true,
+            ..Settings::default()
+        };
+        windowed.save(&save_path).unwrap();
+        let text = fs::read_to_string(&save_path).unwrap();
+        assert!(text.contains("fullscreen = false"), "{text}");
+        assert!(!text.contains("window_mode"), "{text}");
+    }
+
+    #[test]
+    fn malformed_and_out_of_range_new_fields_fall_back_per_field_with_warnings() {
+        let dir = tempdir().unwrap();
+        let contents = r#"
+[video]
+window_mode = "invalid_mode"
+resolution_width = 0
+resolution_height = "tall"
+frame_limit = -10
+render_scale = 500
+upscaling = "dlss"
+vsync = true
+
+[graphics]
+anti_aliasing = "taa"
+texture_filtering = 16
+smooth_lighting = "yes"
+fog = false
+weather_detail = "monsoon"
+
+[post_processing]
+hdr = 1
+tonemap = "filmic"
+bloom = "ultra"
+sharpness = -5
+gamma = 3.0
+vignette = "extreme"
+"#;
+        let path = write_settings_file(&dir, contents);
+        let (settings, warnings) = load_with_warnings(&path);
+
+        // Invalid fields fall back (or clamp for numeric fields).
+        let d = Settings::default();
+        assert_eq!(settings.window_mode, d.window_mode);
+        assert_eq!(settings.resolution, Resolution::Native);
+        assert_eq!(settings.frame_limit, 0);
+        assert_eq!(settings.render_scale_pct, RENDER_SCALE_MAX as u16);
+        assert_eq!(settings.upscaling, d.upscaling);
+        assert_eq!(settings.anti_aliasing, d.anti_aliasing);
+        assert_eq!(settings.texture_filtering, d.texture_filtering);
+        assert_eq!(settings.smooth_lighting, d.smooth_lighting);
+        assert_eq!(settings.weather_detail, d.weather_detail);
+        assert_eq!(settings.hdr, d.hdr);
+        assert_eq!(settings.tonemap, d.tonemap);
+        assert_eq!(settings.bloom, d.bloom);
+        assert_eq!(settings.sharpness_pct, SHARPNESS_MIN as u8);
+        assert_eq!(settings.gamma, GAMMA_MAX as f32);
+        assert_eq!(settings.vignette, d.vignette);
+
+        // Valid sibling fields survive.
+        assert!(settings.vsync);
+        assert!(!settings.fog_enabled);
+
+        let fields = warning_fields(&warnings);
+        for expected in [
+            "video.window_mode",
+            "video.resolution_width",
+            "video.resolution_height",
+            "video.frame_limit",
+            "video.render_scale",
+            "video.upscaling",
+            "graphics.anti_aliasing",
+            "graphics.texture_filtering",
+            "graphics.smooth_lighting",
+            "graphics.weather_detail",
+            "post_processing.hdr",
+            "post_processing.tonemap",
+            "post_processing.bloom",
+            "post_processing.sharpness",
+            "post_processing.gamma",
+            "post_processing.vignette",
+        ] {
+            assert!(
+                fields.contains(&expected),
+                "missing warning for `{expected}` in {fields:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrong_type_sections_and_unpaired_resolution_warn_gracefully() {
+        let dir = tempdir().unwrap();
+
+        let bad_sections = write_settings_file(
+            &dir,
+            "graphics = 42\npost_processing = \"none\"\n[video]\nresolution_width = 1920\n",
+        );
+        let (settings, warnings) = load_with_warnings(&bad_sections);
+        assert_eq!(settings.resolution, Resolution::Native);
+        let fields = warning_fields(&warnings);
+        assert!(fields.contains(&"graphics"));
+        assert!(fields.contains(&"post_processing"));
+        assert!(fields.contains(&"video.resolution_height"));
+    }
+
+    #[test]
+    fn presets_apply_exact_spec_values_and_preserve_display_and_user_prefs() {
+        let mut settings = Settings {
+            window_mode: WindowMode::Borderless,
+            fullscreen: true,
+            resolution: Resolution::Custom {
+                width: 1920,
+                height: 1080,
+            },
+            vsync: true,
+            frame_limit: 120,
+            fov_degrees: 95.0,
+            gamma: 1.15,
+            mouse_sensitivity: 0.004,
+            volume: 55,
+            pack_stack: vec!["my-pack".to_string()],
+            keybinds: Keybinds {
+                forward: KeyCode::KeyE,
+                ..Keybinds::default()
+            },
+            ..Settings::default()
+        };
+
+        assert_eq!(
+            Settings::default().detected_preset(),
+            GraphicsPreset::Custom
+        );
+
+        settings.apply_preset(GraphicsPreset::Low);
+        assert_eq!(settings.render_distance, 8);
+        assert_eq!(settings.render_scale_pct, 75);
+        assert_eq!(settings.upscaling, UpscalingMode::Fsr1);
+        assert_eq!(settings.sharpness_pct, 30);
+        assert_eq!(settings.anti_aliasing, AntiAliasing::Off);
+        assert_eq!(settings.texture_filtering, TextureFiltering::Nearest);
+        assert!(!settings.hdr);
+        assert_eq!(settings.tonemap, TonemapMode::None);
+        assert_eq!(settings.bloom, BloomQuality::Off);
+        assert_eq!(settings.vignette, VignetteQuality::Off);
+        assert!(!settings.smooth_lighting);
+        assert!(settings.fog_enabled);
+        assert_eq!(settings.weather_detail, WeatherDetail::Low);
+        assert!(!settings.dynamic_sunlight);
+        assert_eq!(settings.shadows, ShadowQuality::Off);
+        assert_eq!(settings.shadow_distance, 64);
+        assert!(!settings.soft_shadows);
+        assert!(!settings.contact_shadows);
+        assert_eq!(settings.volumetric_sunlight, VolumetricQuality::Off);
+        assert_eq!(settings.water_reflections, WaterReflections::Off);
+        assert_eq!(settings.detected_preset(), GraphicsPreset::Low);
+
+        settings.apply_preset(GraphicsPreset::Medium);
+        assert_eq!(settings.render_distance, 16);
+        assert_eq!(settings.render_scale_pct, 100);
+        assert_eq!(settings.upscaling, UpscalingMode::Fsr1);
+        assert_eq!(settings.sharpness_pct, 0);
+        assert_eq!(settings.anti_aliasing, AntiAliasing::Fxaa);
+        assert_eq!(settings.texture_filtering, TextureFiltering::Trilinear);
+        assert!(!settings.hdr);
+        assert_eq!(settings.tonemap, TonemapMode::None);
+        assert_eq!(settings.bloom, BloomQuality::Off);
+        assert_eq!(settings.vignette, VignetteQuality::Off);
+        assert!(settings.smooth_lighting);
+        assert!(settings.fog_enabled);
+        assert_eq!(settings.weather_detail, WeatherDetail::Normal);
+        assert!(settings.dynamic_sunlight);
+        assert_eq!(settings.shadows, ShadowQuality::Low);
+        assert_eq!(settings.shadow_distance, 96);
+        assert!(settings.soft_shadows);
+        assert!(!settings.contact_shadows);
+        assert_eq!(settings.volumetric_sunlight, VolumetricQuality::Off);
+        assert_eq!(settings.water_reflections, WaterReflections::Sky);
+        assert_eq!(settings.detected_preset(), GraphicsPreset::Medium);
+
+        settings.apply_preset(GraphicsPreset::High);
+        assert_eq!(settings.render_distance, 24);
+        assert_eq!(settings.render_scale_pct, 100);
+        assert_eq!(settings.upscaling, UpscalingMode::Fsr1);
+        assert_eq!(settings.sharpness_pct, 10);
+        assert_eq!(settings.anti_aliasing, AntiAliasing::Msaa4x);
+        assert_eq!(settings.texture_filtering, TextureFiltering::Anisotropic8x);
+        assert!(settings.hdr);
+        assert_eq!(settings.tonemap, TonemapMode::Aces);
+        assert_eq!(settings.bloom, BloomQuality::Low);
+        assert_eq!(settings.vignette, VignetteQuality::Low);
+        assert!(settings.smooth_lighting);
+        assert!(settings.fog_enabled);
+        assert_eq!(settings.weather_detail, WeatherDetail::Normal);
+        assert!(settings.dynamic_sunlight);
+        assert_eq!(settings.shadows, ShadowQuality::High);
+        assert_eq!(settings.shadow_distance, 128);
+        assert!(settings.soft_shadows);
+        assert!(settings.contact_shadows);
+        assert_eq!(settings.volumetric_sunlight, VolumetricQuality::Medium);
+        assert_eq!(settings.water_reflections, WaterReflections::Ssr);
+        assert_eq!(settings.detected_preset(), GraphicsPreset::High);
+
+        settings.apply_preset(GraphicsPreset::Ultra);
+        assert_eq!(settings.render_distance, 36);
+        assert_eq!(settings.render_scale_pct, 100);
+        assert_eq!(settings.upscaling, UpscalingMode::Fsr1);
+        assert_eq!(settings.sharpness_pct, 15);
+        assert_eq!(settings.anti_aliasing, AntiAliasing::Msaa4xFxaa);
+        assert_eq!(settings.texture_filtering, TextureFiltering::Anisotropic16x);
+        assert!(settings.hdr);
+        assert_eq!(settings.tonemap, TonemapMode::Agx);
+        assert_eq!(settings.bloom, BloomQuality::Medium);
+        assert_eq!(settings.vignette, VignetteQuality::Low);
+        assert!(settings.smooth_lighting);
+        assert!(settings.fog_enabled);
+        assert_eq!(settings.weather_detail, WeatherDetail::High);
+        assert!(settings.dynamic_sunlight);
+        assert_eq!(settings.shadows, ShadowQuality::Ultra);
+        assert_eq!(settings.shadow_distance, 192);
+        assert!(settings.soft_shadows);
+        assert!(settings.contact_shadows);
+        assert_eq!(settings.volumetric_sunlight, VolumetricQuality::High);
+        assert_eq!(settings.water_reflections, WaterReflections::SsrHigh);
+        assert_eq!(settings.detected_preset(), GraphicsPreset::Ultra);
+
+        // Untouched display & player preferences stay intact.
+        assert_eq!(settings.window_mode, WindowMode::Borderless);
+        assert!(settings.fullscreen);
+        assert_eq!(
+            settings.resolution,
+            Resolution::Custom {
+                width: 1920,
+                height: 1080
+            }
+        );
+        assert!(settings.vsync);
+        assert_eq!(settings.frame_limit, 120);
+        assert_eq!(settings.fov_degrees, 95.0);
+        assert_eq!(settings.gamma, 1.15);
+        assert_eq!(settings.mouse_sensitivity, 0.004);
+        assert_eq!(settings.volume, 55);
+        assert_eq!(settings.pack_stack, vec!["my-pack"]);
+        assert_eq!(settings.keybinds.forward, KeyCode::KeyE);
+
+        // Custom preset is a no-op.
+        let before = settings.clone();
+        settings.apply_preset(GraphicsPreset::Custom);
+        assert_eq!(settings, before);
+
+        // Mutating one preset-controlled field triggers Custom detection.
+        settings.fog_enabled = false;
+        assert_eq!(settings.detected_preset(), GraphicsPreset::Custom);
+    }
+
+    #[test]
+    fn to_graphics_config_maps_and_clamps_all_fields() {
+        assert_eq!(
+            Settings::default().to_graphics_config(),
+            GraphicsConfig::default()
+        );
+
+        let settings = Settings {
+            render_scale_pct: 75,
+            upscaling: UpscalingMode::Bilinear,
+            anti_aliasing: AntiAliasing::Msaa4xFxaa,
+            texture_filtering: TextureFiltering::Anisotropic8x,
+            hdr: true,
+            tonemap: TonemapMode::Aces,
+            bloom: BloomQuality::Medium,
+            sharpness_pct: 35,
+            gamma: 1.2,
+            vignette: VignetteQuality::Low,
+            smooth_lighting: false,
+            fog_enabled: false,
+            weather_detail: WeatherDetail::High,
+            ..Settings::default()
+        };
+
+        assert_eq!(
+            settings.to_graphics_config(),
+            GraphicsConfig {
+                render_scale: 0.75,
+                upscaling: UpscalingMode::Bilinear,
+                anti_aliasing: AntiAliasing::Msaa4xFxaa,
+                texture_filtering: TextureFiltering::Anisotropic8x,
+                hdr: true,
+                tonemap: TonemapMode::Aces,
+                bloom: BloomQuality::Medium,
+                sharpness: 0.35,
+                gamma: 1.2,
+                vignette: VignetteQuality::Low,
+                smooth_lighting: false,
+                fog_enabled: false,
+                weather_detail: WeatherDetail::High,
+                ..GraphicsConfig::default()
+            }
+        );
+
+        let out_of_bounds = Settings {
+            render_scale_pct: 999,
+            sharpness_pct: 250,
+            gamma: 5.0,
+            ..Settings::default()
+        };
+        let clamped = out_of_bounds.to_graphics_config();
+        assert_eq!(clamped.render_scale, 2.0);
+        assert_eq!(clamped.sharpness, 1.0);
+        assert_eq!(clamped.gamma, 1.5);
+    }
+
+    #[test]
+    fn settings_constants_and_non_finite_gamma_and_single_section_omission() {
+        assert_eq!(RENDER_SCALE_MIN, 50);
+        assert_eq!(RENDER_SCALE_MAX, 200);
+        assert_eq!(RENDER_SCALE_STEP, 5);
+        assert_eq!(DEFAULT_RENDER_SCALE_PCT, 100);
+        assert_eq!(SHARPNESS_MIN, 0);
+        assert_eq!(SHARPNESS_MAX, 100);
+        assert_eq!(SHARPNESS_STEP, 5);
+        assert_eq!(DEFAULT_SHARPNESS_PCT, 0);
+        assert_eq!(GAMMA_MIN, 0.70);
+        assert_eq!(GAMMA_MAX, 1.50);
+        assert_eq!(GAMMA_STEP, 0.05);
+        assert_eq!(DEFAULT_GAMMA, 1.0);
+        assert_eq!(FRAME_LIMIT_PRESETS, [0, 30, 60, 90, 120, 144, 165, 240]);
+        assert_eq!(
+            STANDARD_RESOLUTIONS,
+            [
+                (1280, 720),
+                (1600, 900),
+                (1920, 1080),
+                (2560, 1440),
+                (3840, 2160),
+            ]
+        );
+
+        let dir = tempdir().unwrap();
+
+        // Explicit window_mode overrides legacy fullscreen, and non-finite gamma warns & falls back.
+        let path = write_settings_file(
+            &dir,
+            "[video]\nwindow_mode = \"windowed\"\nfullscreen = true\nframe_limit = 5000\nresolution_width = 99999\nresolution_height = 1080\n[post_processing]\ngamma = nan\n",
+        );
+        let (loaded, warnings) = load_with_warnings(&path);
+        assert_eq!(loaded.window_mode, WindowMode::Windowed);
+        assert!(!loaded.fullscreen);
+        assert_eq!(loaded.frame_limit, 1000);
+        assert_eq!(loaded.resolution, Resolution::Native);
+        assert_eq!(loaded.gamma, DEFAULT_GAMMA);
+        let fields = warning_fields(&warnings);
+        assert!(fields.contains(&"video.frame_limit"));
+        assert!(fields.contains(&"video.resolution_width"));
+        assert!(fields.contains(&"post_processing.gamma"));
+
+        // Single non-default [graphics] setting omits [post_processing] and default keys.
+        let save_path = dir.path().join("partial.toml");
+        let only_graphics = Settings {
+            smooth_lighting: false,
+            ..Settings::default()
+        };
+        only_graphics.save(&save_path).unwrap();
+        let text = fs::read_to_string(&save_path).unwrap();
+        assert!(text.contains("[graphics]"), "{text}");
+        assert!(text.contains("smooth_lighting = false"), "{text}");
+        assert!(!text.contains("[post_processing]"), "{text}");
+        assert!(!text.contains("anti_aliasing"), "{text}");
+
+        // Non-preset fields do not invalidate detected_preset, while any preset field mutation does.
+        let mut preset = Settings::default();
+        preset.apply_preset(GraphicsPreset::High);
+        preset.fov_degrees = 100.0;
+        preset.gamma = 1.3;
+        preset.window_mode = WindowMode::Borderless;
+        assert_eq!(preset.detected_preset(), GraphicsPreset::High);
+
+        let mutations: [fn(&mut Settings); 20] = [
+            |s| s.render_distance = 12,
+            |s| s.render_scale_pct = 90,
+            |s| s.upscaling = UpscalingMode::Bilinear,
+            |s| s.sharpness_pct = 50,
+            |s| s.anti_aliasing = AntiAliasing::Off,
+            |s| s.texture_filtering = TextureFiltering::Nearest,
+            |s| s.hdr = false,
+            |s| s.tonemap = TonemapMode::Reinhard,
+            |s| s.bloom = BloomQuality::High,
+            |s| s.vignette = VignetteQuality::Medium,
+            |s| s.smooth_lighting = false,
+            |s| s.fog_enabled = false,
+            |s| s.weather_detail = WeatherDetail::Off,
+            |s| s.dynamic_sunlight = false,
+            |s| s.shadows = ShadowQuality::Low,
+            |s| s.shadow_distance = 160,
+            |s| s.soft_shadows = false,
+            |s| s.contact_shadows = false,
+            |s| s.volumetric_sunlight = VolumetricQuality::Off,
+            |s| s.water_reflections = WaterReflections::Off,
+        ];
+        for (idx, mutate) in mutations.into_iter().enumerate() {
+            let mut mutated = preset.clone();
+            mutate(&mut mutated);
+            assert_eq!(
+                mutated.detected_preset(),
+                GraphicsPreset::Custom,
+                "mutation {idx} should detect Custom"
+            );
+        }
+    }
+
+    #[test]
+    fn shaders_section_omits_defaults_round_trips_and_warns_per_field() {
+        let dir = tempdir().unwrap();
+
+        let default_path = dir.path().join("default_shaders.toml");
+        Settings::default().save(&default_path).unwrap();
+        let default_toml = fs::read_to_string(&default_path).unwrap();
+        assert!(!default_toml.contains("[shaders]"), "{default_toml}");
+
+        let custom = Settings {
+            dynamic_sunlight: true,
+            shadows: ShadowQuality::High,
+            shadow_distance: 192,
+            soft_shadows: false,
+            contact_shadows: true,
+            volumetric_sunlight: VolumetricQuality::Medium,
+            water_reflections: WaterReflections::SsrHigh,
+            ..Settings::default()
+        };
+        let custom_path = dir.path().join("custom_shaders.toml");
+        custom.save(&custom_path).unwrap();
+        let custom_toml = fs::read_to_string(&custom_path).unwrap();
+        assert!(custom_toml.contains("[shaders]"), "{custom_toml}");
+
+        let (loaded, warnings) = load_with_warnings(&custom_path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(loaded, custom);
+
+        let bad_path = write_settings_file(
+            &dir,
+            "[shaders]\ndynamic_sunlight = \"yes\"\nshadows = \"raytraced\"\nshadow_distance = 999\nsoft_shadows = 123\ncontact_shadows = true\nvolumetric_sunlight = \"ultra\"\nwater_reflections = \"planar\"\n",
+        );
+        let (fallback, bad_warnings) = load_with_warnings(&bad_path);
+        assert!(!fallback.dynamic_sunlight);
+        assert_eq!(fallback.shadows, ShadowQuality::Off);
+        assert_eq!(fallback.shadow_distance, SHADOW_DISTANCE_MAX as u16);
+        assert!(fallback.soft_shadows);
+        assert!(fallback.contact_shadows);
+        assert_eq!(fallback.volumetric_sunlight, VolumetricQuality::Off);
+        assert_eq!(fallback.water_reflections, WaterReflections::Off);
+
+        let fields = warning_fields(&bad_warnings);
+        assert!(fields.contains(&"shaders.dynamic_sunlight"));
+        assert!(fields.contains(&"shaders.shadows"));
+        assert!(fields.contains(&"shaders.shadow_distance"));
+        assert!(fields.contains(&"shaders.soft_shadows"));
+        assert!(fields.contains(&"shaders.volumetric_sunlight"));
+        assert!(fields.contains(&"shaders.water_reflections"));
     }
 }
