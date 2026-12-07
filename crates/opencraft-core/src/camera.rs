@@ -207,6 +207,9 @@ mod tests {
         cam.z_far = 800.0;
         assert_eq!(cam.with_effective_z_far(16).z_far, 800.0);
         assert_eq!(cam.with_effective_z_far(64).z_far, 2112.0);
-        assert_eq!(cam.z_far, 800.0, "original camera.z_far must stay untouched");
+        assert_eq!(
+            cam.z_far, 800.0,
+            "original camera.z_far must stay untouched"
+        );
     }
 }

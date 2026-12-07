@@ -102,11 +102,7 @@ pub fn compute_cascade_splits(shadow_distance: u16, cascade_count: u32) -> [f32;
         0 => [max_d, max_d, max_d],
         1 => [max_d, max_d, max_d],
         2 => [(max_d * 0.28).max(16.0), max_d, max_d],
-        _ => [
-            (max_d * 0.16).max(12.0),
-            (max_d * 0.44).max(28.0),
-            max_d,
-        ],
+        _ => [(max_d * 0.16).max(12.0), (max_d * 0.44).max(28.0), max_d],
     }
 }
 
@@ -175,7 +171,10 @@ pub fn compute_active_light(
         let noon_sun = [0.96, 0.92, 0.84];
         let dawn_amb = [0.30, 0.28, 0.38];
         let noon_amb = [0.40, 0.47, 0.58];
-        (lerp3(dawn_sun, noon_sun, noon_t), lerp3(dawn_amb, noon_amb, noon_t))
+        (
+            lerp3(dawn_sun, noon_sun, noon_t),
+            lerp3(dawn_amb, noon_amb, noon_t),
+        )
     };
 
     ActiveLight {
@@ -1507,9 +1506,10 @@ impl ShadowStage {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: NonZeroU64::new(
-                                std::mem::size_of::<LightingShadowUniform>() as u64,
-                            ),
+                            min_binding_size: NonZeroU64::new(std::mem::size_of::<
+                                LightingShadowUniform,
+                            >()
+                                as u64),
                         },
                         count: None,
                     },
@@ -1716,41 +1716,40 @@ impl ShadowStage {
                 }],
             });
 
-        let make_depth_resolve_pipeline =
-            |label: &str, wgsl: &str, bgl: &wgpu::BindGroupLayout| {
-                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(&format!("{label}_shader")),
-                    source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-                });
-                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some(&format!("{label}_layout")),
-                    bind_group_layouts: &[bgl],
-                    push_constant_ranges: &[],
-                });
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: "vs_main",
-                        buffers: &[],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: "fs_main",
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: wgpu::TextureFormat::R32Float,
-                            // R32Float is unblendable in WebGPU core; blend MUST be None.
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::RED,
-                        })],
-                    }),
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
-                })
-            };
+        let make_depth_resolve_pipeline = |label: &str, wgsl: &str, bgl: &wgpu::BindGroupLayout| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(&format!("{label}_shader")),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(&format!("{label}_layout")),
+                bind_group_layouts: &[bgl],
+                push_constant_ranges: &[],
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs_main",
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "fs_main",
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R32Float,
+                        // R32Float is unblendable in WebGPU core; blend MUST be None.
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::RED,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+            })
+        };
 
         let depth_resolve_1x_pipeline = make_depth_resolve_pipeline(
             "depth_resolve_1x_pipeline",
@@ -1843,10 +1842,8 @@ impl ShadowStage {
                 multiview: None,
             })
         };
-        let vol_blur_h_pipeline =
-            make_blur_pipeline("vol_blur_h_pipeline", VOLUMETRIC_BLUR_H_WGSL);
-        let vol_blur_v_pipeline =
-            make_blur_pipeline("vol_blur_v_pipeline", VOLUMETRIC_BLUR_V_WGSL);
+        let vol_blur_h_pipeline = make_blur_pipeline("vol_blur_h_pipeline", VOLUMETRIC_BLUR_H_WGSL);
+        let vol_blur_v_pipeline = make_blur_pipeline("vol_blur_v_pipeline", VOLUMETRIC_BLUR_V_WGSL);
 
         let (contact_shadow_pipeline, vol_composite_pipeline) =
             create_contact_and_composite_pipelines(
@@ -1873,10 +1870,8 @@ impl ShadowStage {
             &depth_resolve_msaa_bgl,
             scene,
         );
-        let vol_a_bg =
-            create_vol_tex_bg(device, &vol_tex_bgl, "vol_a_bg", &targets.vol_a_view);
-        let vol_b_bg =
-            create_vol_tex_bg(device, &vol_tex_bgl, "vol_b_bg", &targets.vol_b_view);
+        let vol_a_bg = create_vol_tex_bg(device, &vol_tex_bgl, "vol_a_bg", &targets.vol_a_view);
+        let vol_b_bg = create_vol_tex_bg(device, &vol_tex_bgl, "vol_b_bg", &targets.vol_b_view);
 
         Self {
             lighting_shadow_bgl,
@@ -2113,12 +2108,7 @@ impl ShadowStage {
                 active.ambient[2],
                 pack_shader_flags(&cfg, active.is_night, cfg.hdr),
             ],
-            shadow_params: [
-                1.0 / res.max(1) as f32,
-                0.03,
-                0.00022,
-                pcf_taps,
-            ],
+            shadow_params: [1.0 / res.max(1) as f32, 0.03, 0.00022, pcf_taps],
             camera_inv_view_proj: inv_vp.to_cols_array_2d(),
             water_params: [
                 weather_phase * 0.05,
@@ -2165,8 +2155,8 @@ impl ShadowStage {
         let cascade_count = (cfg.shadows.cascade_count() as usize).min(MAX_SHADOW_CASCADES);
         let cs = CHUNK_SIZE as f32;
 
-        for c in 0..cascade_count {
-            let c_frustum = Frustum::from_view_proj(&cascade_vps[c]);
+        for (c, cascade_vp) in cascade_vps.iter().enumerate().take(cascade_count) {
+            let c_frustum = Frustum::from_view_proj(cascade_vp);
             let offset = (c as u32) * self.cascade_stride;
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("csm_shadow_pass"),
@@ -2471,7 +2461,10 @@ mod tests {
         let l_night = compute_active_light(&midnight, 0.34, Precipitation::Clear);
         assert!(l_night.is_night);
         assert!((l_night.strength - 1.0).abs() < 1e-5);
-        assert!(l_night.color[2] > l_night.color[0], "moonlight is cool blue");
+        assert!(
+            l_night.color[2] > l_night.color[0],
+            "moonlight is cool blue"
+        );
     }
 
     #[test]
@@ -2613,13 +2606,25 @@ mod tests {
         };
 
         for &(normal, p0, p1) in &[
-            (Vec3::Y, Vec3::new(152.0, 64.0, -318.0), Vec3::new(152.5, 64.0, -317.6)),
-            (Vec3::X, Vec3::new(155.0, 65.0, -315.0), Vec3::new(155.0, 65.4, -314.7)),
+            (
+                Vec3::Y,
+                Vec3::new(152.0, 64.0, -318.0),
+                Vec3::new(152.5, 64.0, -317.6),
+            ),
+            (
+                Vec3::X,
+                Vec3::new(155.0, 65.0, -315.0),
+                Vec3::new(155.0, 65.4, -314.7),
+            ),
         ] {
             let nr = normal.dot(r0 / len0);
             let nu = normal.dot(r1 / len1);
             let nl = normal.dot(r2 / len2);
-            let denom = if nl >= 0.0 { nl.max(0.18) } else { nl.min(-0.18) };
+            let denom = if nl >= 0.0 {
+                nl.max(0.18)
+            } else {
+                nl.min(-0.18)
+            };
             let dz_du = -(nr * 2.0 * len2) / (len0 * denom);
             let dz_dv = (nu * 2.0 * len2) / (len1 * denom);
 

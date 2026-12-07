@@ -3088,8 +3088,7 @@ mod tests {
 
         let mut data = make_save(5u32);
         data.player.render_distance = 64; // at the 4..64 ceiling
-        let session =
-            WorldSession::session_from_save(data, PathBuf::from("/tmp/keep.mcvx"));
+        let session = WorldSession::session_from_save(data, PathBuf::from("/tmp/keep.mcvx"));
         assert_eq!(session.world.render_distance(), 64);
 
         let mut data = make_save(5u32);

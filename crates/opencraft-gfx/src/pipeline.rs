@@ -1840,6 +1840,7 @@ struct WorldPipelines {
     weather_pipeline: wgpu::RenderPipeline,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_world_pipelines(
     ctx: &RenderContext,
     camera_bgl: &wgpu::BindGroupLayout,
@@ -2259,13 +2260,8 @@ impl VoxelRenderer {
             vertex_count: weather_vertex_count,
         });
 
-        let hud_overlay_pipeline = create_overlay_pipeline(
-            ctx,
-            "hud_overlay_pipeline",
-            ctx.config.format,
-            1,
-            false,
-        );
+        let hud_overlay_pipeline =
+            create_overlay_pipeline(ctx, "hud_overlay_pipeline", ctx.config.format, 1, false);
 
         let post_processor = PostProcessor::new(ctx, &scene_targets);
 
@@ -2352,12 +2348,8 @@ impl VoxelRenderer {
         }
 
         if scope >= ReconfigScope::Targets {
-            self.scene_targets = SceneTargets::new(
-                &ctx.device,
-                &next,
-                ctx.config.width,
-                ctx.config.height,
-            );
+            self.scene_targets =
+                SceneTargets::new(&ctx.device, &next, ctx.config.width, ctx.config.height);
             self.post_processor
                 .rebuild_bind_groups(&ctx.device, &self.scene_targets);
             self.shadow_stage
@@ -2459,8 +2451,10 @@ impl VoxelRenderer {
             max_dist,
             sky.fog_range_factor,
         );
-        let world_flags =
-            pack_world_flags(self.graphics_config.smooth_lighting, self.graphics_config.hdr);
+        let world_flags = pack_world_flags(
+            self.graphics_config.smooth_lighting,
+            self.graphics_config.hdr,
+        );
         let cam_uniform = CameraUniform {
             view_proj: vp.to_cols_array_2d(),
             camera_pos: [
@@ -2485,12 +2479,8 @@ impl VoxelRenderer {
             bytemuck::bytes_of(&sky.celestial),
         );
 
-        let world_overlay_verts = build_world_overlay_vertices(
-            &vp,
-            target_block,
-            selection_box,
-            show_overlays,
-        );
+        let world_overlay_verts =
+            build_world_overlay_vertices(&vp, target_block, selection_box, show_overlays);
         let world_overlay_buf = if world_overlay_verts.is_empty() {
             None
         } else {
@@ -2504,12 +2494,8 @@ impl VoxelRenderer {
             )
         };
 
-        let hud_overlay_verts = build_hud_overlay_vertices(
-            aspect,
-            hotbar_rects,
-            selected_slot,
-            show_overlays,
-        );
+        let hud_overlay_verts =
+            build_hud_overlay_vertices(aspect, hotbar_rects, selected_slot, show_overlays);
         let hud_overlay_buf = if hud_overlay_verts.is_empty() {
             None
         } else {
@@ -3844,15 +3830,8 @@ mod tests {
 
         let world = build_world_overlay_vertices(&Mat4::IDENTITY, target, cage, true);
         let hud = build_hud_overlay_vertices(1.77, &hotbar, 2, true);
-        let combined = build_overlay_line_vertices(
-            &Mat4::IDENTITY,
-            1.77,
-            target,
-            cage,
-            &hotbar,
-            2,
-            true,
-        );
+        let combined =
+            build_overlay_line_vertices(&Mat4::IDENTITY, 1.77, target, cage, &hotbar, 2, true);
 
         assert_eq!(world.len(), 24 + 24);
         assert_eq!(hud.len(), 4 + 72);
@@ -3866,7 +3845,16 @@ mod tests {
 
         assert!(build_world_overlay_vertices(&Mat4::IDENTITY, target, cage, false).is_empty());
         assert!(build_hud_overlay_vertices(1.77, &hotbar, 2, false).is_empty());
-        assert!(build_overlay_line_vertices(&Mat4::IDENTITY, 1.77, target, cage, &hotbar, 2, false).is_empty());
+        assert!(build_overlay_line_vertices(
+            &Mat4::IDENTITY,
+            1.77,
+            target,
+            cage,
+            &hotbar,
+            2,
+            false
+        )
+        .is_empty());
     }
 
     #[test]
@@ -3925,8 +3913,9 @@ mod tests {
                 "{name} must bypass AO when smooth_lighting is false"
             );
 
-            let module = wgpu::naga::front::wgsl::parse_str(shader)
-                .unwrap_or_else(|err| panic!("{name} failed parse: {}", err.emit_to_string(shader)));
+            let module = wgpu::naga::front::wgsl::parse_str(shader).unwrap_or_else(|err| {
+                panic!("{name} failed parse: {}", err.emit_to_string(shader))
+            });
             validator
                 .validate(&module)
                 .unwrap_or_else(|err| panic!("{name} failed naga validation: {err:?}"));
@@ -3951,8 +3940,12 @@ mod tests {
         let code = &src[..src.find("#[cfg(test)]").expect("test module marker")];
 
         assert!(code.contains("pub fn graphics_config(&self) -> GraphicsConfig"));
-        assert!(code.contains("pub fn apply_graphics_config(&mut self, ctx: &RenderContext, next: GraphicsConfig)"));
-        assert!(code.contains("pub fn resize(&mut self, ctx: &RenderContext, width: u32, height: u32)"));
+        assert!(code.contains(
+            "pub fn apply_graphics_config(&mut self, ctx: &RenderContext, next: GraphicsConfig)"
+        ));
+        assert!(
+            code.contains("pub fn resize(&mut self, ctx: &RenderContext, width: u32, height: u32)")
+        );
         assert!(code.contains("camera.with_effective_z_far(render_distance)"));
         assert!(code.contains("pack_world_flags("));
         assert!(code.contains("effective_fog_with_toggle("));
@@ -3962,8 +3955,12 @@ mod tests {
         assert!(code.contains("label: Some(\"hud_overlay_pass\")"));
 
         let main_at = code.find("label: Some(\"main_pass\")").expect("main_pass");
-        let post_at = code.find("encode_post_passes(").expect("encode_post_passes");
-        let hud_at = code.find("label: Some(\"hud_overlay_pass\")").expect("hud_overlay_pass");
+        let post_at = code
+            .find("encode_post_passes(")
+            .expect("encode_post_passes");
+        let hud_at = code
+            .find("label: Some(\"hud_overlay_pass\")")
+            .expect("hud_overlay_pass");
         let ui_at = code.find("label: Some(\"ui_pass\")").expect("ui_pass");
         assert!(
             main_at < post_at && post_at < hud_at && hud_at < ui_at,

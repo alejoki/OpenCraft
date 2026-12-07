@@ -609,8 +609,7 @@ impl Settings {
                 .then(|| enum_to_str(SHADOW_QUALITY_STRINGS, &self.shadows)),
             shadow_distance: (self.shadow_distance != defaults.shadow_distance)
                 .then_some(self.shadow_distance),
-            soft_shadows: (self.soft_shadows != defaults.soft_shadows)
-                .then_some(self.soft_shadows),
+            soft_shadows: (self.soft_shadows != defaults.soft_shadows).then_some(self.soft_shadows),
             contact_shadows: (self.contact_shadows != defaults.contact_shadows)
                 .then_some(self.contact_shadows),
             volumetric_sunlight: (self.volumetric_sunlight != defaults.volumetric_sunlight)

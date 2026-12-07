@@ -4533,7 +4533,8 @@ mod tests {
 
         let mut bytes = Vec::new();
         save_world_to_bytes(&mut bytes, &data).expect("save at render_distance=64 should succeed");
-        let loaded = load_world_from_bytes(&bytes).expect("load at render_distance=64 should succeed");
+        let loaded =
+            load_world_from_bytes(&bytes).expect("load at render_distance=64 should succeed");
         assert_eq!(loaded.player.render_distance, 64);
 
         let mut clamped_player = sample_player();

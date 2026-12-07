@@ -109,12 +109,12 @@ use opencraft::render::texture::{
 };
 #[cfg(test)]
 use opencraft::settings::keybind::key_to_string;
-#[cfg(test)]
-use opencraft::settings::{VolumetricQuality, WaterReflections};
 use opencraft::settings::{
     load_with_warnings, GraphicsPreset, Keybinds, Resolution, Settings, SettingsWarning,
     ShadowQuality, WindowMode, DEFAULT_SETTINGS_PATH, STANDARD_RESOLUTIONS, VOLUME_MAX, VOLUME_MIN,
 };
+#[cfg(test)]
+use opencraft::settings::{VolumetricQuality, WaterReflections};
 #[cfg(test)]
 use opencraft::startup::startup_session;
 use opencraft::startup::{
@@ -1330,10 +1330,7 @@ fn sky_uniform_from_time(time_of_day: u32) -> opencraft_gfx::sky::SkyUniform {
 /// Sub-tick-smooth celestial uniform using the fractional part of `weather_phase`
 /// (`cycle_phase`) while staying bit-identical to [`sky_uniform_from_time`] when
 /// fractional ticks are zero.
-fn sky_uniform_from_phase(
-    time_of_day: u32,
-    weather_phase: f32,
-) -> opencraft_gfx::sky::SkyUniform {
+fn sky_uniform_from_phase(time_of_day: u32, weather_phase: f32) -> opencraft_gfx::sky::SkyUniform {
     let frac = if weather_phase.is_finite() {
         weather_phase.rem_euclid(1.0)
     } else {

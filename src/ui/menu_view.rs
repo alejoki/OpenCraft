@@ -2014,8 +2014,7 @@ mod tests {
         menu.set_graphics_sub_tab(GraphicsSubTab::Shaders);
 
         let default_settings = Settings::default();
-        let default_frame =
-            build_settings_view(SW, SH, None, &default_settings, &menu, "Default");
+        let default_frame = build_settings_view(SW, SH, None, &default_settings, &menu, "Default");
         assert_frame_within_bounds(&default_frame, "shaders_default");
         assert!(default_frame.labels.iter().any(|l| l.text == "128 blk"));
         assert!(default_frame.labels.iter().any(|l| l.text == "(Off)"));
@@ -2054,8 +2053,7 @@ mod tests {
             water_reflections: WaterReflections::SsrHigh,
             ..Settings::default()
         };
-        let active_frame =
-            build_settings_view(SW, SH, None, &active_settings, &menu, "Default");
+        let active_frame = build_settings_view(SW, SH, None, &active_settings, &menu, "Default");
         assert_frame_within_bounds(&active_frame, "shaders_active");
         assert!(active_frame.labels.iter().any(|l| l.text == "Ultra"));
         assert!(active_frame.labels.iter().any(|l| l.text == "192 blk"));
