@@ -1327,6 +1327,37 @@ fn sky_uniform_from_time(time_of_day: u32) -> opencraft_gfx::sky::SkyUniform {
     }
 }
 
+/// Sub-tick-smooth celestial uniform using the fractional part of `weather_phase`
+/// (`cycle_phase`) while staying bit-identical to [`sky_uniform_from_time`] when
+/// fractional ticks are zero.
+fn sky_uniform_from_phase(
+    time_of_day: u32,
+    weather_phase: f32,
+) -> opencraft_gfx::sky::SkyUniform {
+    let frac = if weather_phase.is_finite() {
+        weather_phase.rem_euclid(1.0)
+    } else {
+        0.0
+    };
+    if frac == 0.0 {
+        return sky_uniform_from_time(time_of_day);
+    }
+    let smooth_ticks = time_of_day as f32 + frac;
+    let sun = daycycle::sun_direction_phase(smooth_ticks);
+    let moon = daycycle::moon_direction_phase(smooth_ticks);
+    let star_angle = sun.y.atan2(sun.x);
+    opencraft_gfx::sky::SkyUniform {
+        sun_dir: [sun.x, sun.y, sun.z, 0.0],
+        moon_dir: [moon.x, moon.y, moon.z, 0.0],
+        params: [
+            daycycle::sun_brightness(time_of_day),
+            daycycle::moon_brightness(time_of_day),
+            daycycle::star_visibility(time_of_day),
+            star_angle,
+        ],
+    }
+}
+
 /// Static sky geometry built once from the day-cycle constants.
 ///
 /// The crate owns the billboard expansion; the host owns the deterministic
@@ -1359,7 +1390,7 @@ fn sky_params(
     weather_phase: f32,
 ) -> SkyParams {
     SkyParams {
-        celestial: sky_uniform_from_time(time_of_day),
+        celestial: sky_uniform_from_phase(time_of_day, weather_phase),
         underwater,
         day_factor: palette.day_factor,
         // Weather travels through the same grouped struct so render_frame's
@@ -22810,6 +22841,35 @@ stack = 64
             (midnight.params[2] - 1.0).abs() < 1e-5,
             "midnight star visibility is full"
         );
+
+        let palette = daycycle::sky_palette(2_000);
+        let discrete = sky_params(
+            palette,
+            2_000,
+            false,
+            Weather::Clear,
+            daycycle::CLEAR_FOG_RANGE_FACTOR,
+            0.0,
+        );
+        assert_eq!(
+            bytemuck::bytes_of(&discrete.celestial),
+            bytemuck::bytes_of(&sky_uniform_from_time(2_000)),
+            "zero fractional phase keeps sky_uniform_from_time bit-identical"
+        );
+        let mid = sky_params(
+            palette,
+            2_000,
+            false,
+            Weather::Clear,
+            daycycle::CLEAR_FOG_RANGE_FACTOR,
+            2_000.5,
+        );
+        let next = sky_uniform_from_time(2_001);
+        let avg_x = (discrete.celestial.sun_dir[0] + next.sun_dir[0]) * 0.5;
+        let avg_y = (discrete.celestial.sun_dir[1] + next.sun_dir[1]) * 0.5;
+        let len = avg_x.hypot(avg_y);
+        assert!((mid.celestial.sun_dir[0] - avg_x / len).abs() < 1e-5);
+        assert!((mid.celestial.sun_dir[1] - avg_y / len).abs() < 1e-5);
     }
 
     #[test]

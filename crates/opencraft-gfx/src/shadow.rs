@@ -11,7 +11,7 @@
 use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::buffer::{ChunkRenderStore, QUAD_VERTICES};
@@ -168,13 +168,13 @@ pub fn compute_active_light(
     };
 
     let (color, ambient) = if is_night {
-        ([0.42, 0.54, 0.78], [0.10, 0.14, 0.24])
+        ([0.38, 0.50, 0.74], [0.12, 0.16, 0.26])
     } else {
         let noon_t = smoothstep(0.05, 0.38, raw_dir.y);
-        let dawn_sun = [1.35, 0.68, 0.32];
-        let noon_sun = [1.08, 1.02, 0.92];
-        let dawn_amb = [0.24, 0.22, 0.36];
-        let noon_amb = [0.34, 0.44, 0.62];
+        let dawn_sun = [1.18, 0.66, 0.36];
+        let noon_sun = [0.96, 0.92, 0.84];
+        let dawn_amb = [0.30, 0.28, 0.38];
+        let noon_amb = [0.40, 0.47, 0.58];
         (lerp3(dawn_sun, noon_sun, noon_t), lerp3(dawn_amb, noon_amb, noon_t))
     };
 
@@ -204,50 +204,38 @@ pub fn compute_cascade_view_proj(
         Vec3::Y
     };
 
-    let cam_view = Mat4::look_to_rh(camera.position, camera.forward(), Vec3::Y);
-    let cam_proj = Mat4::perspective_rh(camera.fov_y_radians, aspect.max(0.1), near, far);
-    let inv_vp = (cam_proj * cam_view).inverse();
+    // Analytic sub-frustum bounding sphere is 100% invariant to camera rotation,
+    // preventing cascade scale breathing / shadow edge shimmer when looking around.
+    let half_h = far * (camera.fov_y_radians * 0.5).tan();
+    let half_w = half_h * aspect.max(0.1);
+    let half_len = 0.5 * (far - near);
+    let radius = (half_w * half_w + half_h * half_h + half_len * half_len)
+        .sqrt()
+        .ceil()
+        .max(1.0);
+    let center = camera.position + camera.forward() * (0.5 * (near + far));
 
-    let mut corners = [Vec3::ZERO; 8];
-    let mut center = Vec3::ZERO;
-    let mut idx = 0;
-    for &z in &[0.0_f32, 1.0_f32] {
-        for &y in &[-1.0_f32, 1.0_f32] {
-            for &x in &[-1.0_f32, 1.0_f32] {
-                let h = inv_vp * Vec4::new(x, y, z, 1.0);
-                let p = if h.w.abs() > 1e-6 {
-                    h.truncate() / h.w
-                } else {
-                    camera.position
-                };
-                corners[idx] = p;
-                center += p;
-                idx += 1;
-            }
-        }
-    }
-    center /= 8.0;
-
-    let mut radius = 1.0_f32;
-    for c in &corners {
-        radius = radius.max(c.distance(center));
-    }
-    // Slight rounding avoids sub-block jitter from perspective corner floating error.
-    radius = (radius * 16.0).ceil() / 16.0;
-
-    let light_up = if light_dir.y.abs() > 0.99 {
+    // Sun orbits in the XY plane (z == 0), so using +Z (falling back to +X only
+    // when looking along Z) prevents gimbal flips as the sun passes zenith at noon.
+    let light_up = if light_dir.z.abs() < 0.99 {
         Vec3::Z
     } else {
-        Vec3::Y
+        Vec3::X
     };
     let light_rot = Mat4::look_to_rh(Vec3::ZERO, -light_dir, light_up);
-    let center_ls = light_rot.transform_point3(center);
+    // Anchor texel snapping to a local 32-block cell so rotational angle changes
+    // scale by local cell offset (<= 27 blocks) instead of distance from world origin.
+    let anchor = (center / 32.0).round() * 32.0;
+    let rel_ls = light_rot.transform_point3(center - anchor);
     let texel_size = (2.0 * radius) / resolution.max(1) as f32;
-    let snapped_x = (center_ls.x / texel_size).round() * texel_size;
-    let snapped_y = (center_ls.y / texel_size).round() * texel_size;
-    let snapped_center = light_rot
-        .inverse()
-        .transform_point3(Vec3::new(snapped_x, snapped_y, center_ls.z));
+    let snapped_x = (rel_ls.x / texel_size).round() * texel_size;
+    let snapped_y = (rel_ls.y / texel_size).round() * texel_size;
+    let z_snap = texel_size.max(0.25);
+    let snapped_z = (rel_ls.z / z_snap).round() * z_snap;
+    let snapped_center = anchor
+        + light_rot
+            .inverse()
+            .transform_point3(Vec3::new(snapped_x, snapped_y, snapped_z));
 
     let pullback = radius + 128.0;
     let push_far = radius + 64.0;
@@ -496,67 +484,91 @@ struct VertexOutput {
     @location(6) cam_dist: f32,
 };
 
-fn poisson_offset(i: i32) -> vec2<f32> {
-    switch i {
-        case 0: { return vec2<f32>(-0.94201624, -0.39906216); }
-        case 1: { return vec2<f32>(0.94558609, -0.76890725); }
-        case 2: { return vec2<f32>(-0.094184101, -0.92938870); }
-        case 3: { return vec2<f32>(0.34495938, 0.29387760); }
-        case 4: { return vec2<f32>(-0.91588581, 0.45771432); }
-        case 5: { return vec2<f32>(-0.81544232, -0.87912464); }
-        case 6: { return vec2<f32>(-0.38277543, 0.27676845); }
-        case 7: { return vec2<f32>(0.97484398, 0.75648379); }
-        case 8: { return vec2<f32>(0.44323325, -0.97511554); }
-        case 9: { return vec2<f32>(0.53742981, -0.47373420); }
-        case 10: { return vec2<f32>(-0.26496911, -0.41893023); }
-        case 11: { return vec2<f32>(0.79197514, 0.19090188); }
-        case 12: { return vec2<f32>(-0.24188840, 0.99706507); }
-        case 13: { return vec2<f32>(-0.81409955, 0.91437590); }
-        case 14: { return vec2<f32>(0.19984126, 0.78641367); }
-        default: { return vec2<f32>(0.14383161, -0.14100790); }
-    }
-}
-
-fn sample_cascade_pcf(world_pos: vec3<f32>, normal: vec3<f32>, cascade_idx: i32, soft: bool, taps: i32, rot_angle: f32) -> f32 {
+fn sample_cascade_pcf(world_pos: vec3<f32>, normal: vec3<f32>, ndotl: f32, cascade_idx: i32, soft: bool, taps: i32) -> f32 {
     var vp = lighting.cascade_vp_0;
-    var scale_mul = 1.0;
     if cascade_idx == 1 {
         vp = lighting.cascade_vp_1;
-        scale_mul = 2.0;
     } else if cascade_idx == 2 {
         vp = lighting.cascade_vp_2;
-        scale_mul = 4.0;
     }
-    let biased_pos = world_pos + normal * (lighting.shadow_params.y * scale_mul);
+    let r0 = vec3<f32>(vp[0].x, vp[1].x, vp[2].x);
+    let r1 = vec3<f32>(vp[0].y, vp[1].y, vp[2].y);
+    let r2 = vec3<f32>(vp[0].z, vp[1].z, vp[2].z);
+    let len0 = max(length(r0), 1e-5);
+    let len1 = max(length(r1), 1e-5);
+    let len2 = max(length(r2), 1e-5);
+    let texel = lighting.shadow_params.x;
+    let texel_world = (2.0 * texel) / len0;
+    let normal_bias = texel_world * (0.75 + 0.9 * (1.0 - ndotl));
+    let biased_pos = world_pos + normal * normal_bias;
     let sc = vp * vec4<f32>(biased_pos, 1.0);
     let ndc = sc.xyz / max(sc.w, 1e-5);
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || ndc.z <= 0.0 || ndc.z >= 1.0 {
         return 1.0;
     }
-    let cmp_z = clamp(ndc.z - lighting.shadow_params.z * scale_mul, 0.0, 1.0);
+    let cmp_z = clamp(ndc.z - lighting.shadow_params.z, 0.0, 1.0);
     if !soft || taps <= 1 {
         return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, cascade_idx, cmp_z);
     }
-    let s = sin(rot_angle);
-    let c = cos(rot_angle);
-    let spread = lighting.shadow_params.x * 1.65;
+
+    // Receiver-plane depth bias removes self-shadow acne when PCF offsets sample across angled surfaces.
+    let nr = dot(normal, r0 / len0);
+    let nu = dot(normal, r1 / len1);
+    let nl = dot(normal, r2 / len2);
+    let denom = select(min(nl, -0.18), max(nl, 0.18), nl >= 0.0);
+    let dz_du = -(nr * 2.0 * len2) / (len0 * denom);
+    let dz_dv = (nu * 2.0 * len2) / (len1 * denom);
+
     var sum = 0.0;
-    let count = min(taps, 16);
-    for (var i = 0; i < count; i = i + 1) {
-        let off = poisson_offset(i);
-        let rot = vec2<f32>(off.x * c - off.y * s, off.x * s + off.y * c);
-        sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + rot * spread, cascade_idx, cmp_z);
+    var wsum = 0.0;
+    if taps <= 4 {
+        let step = texel * 1.15;
+        for (var iy = 0; iy < 2; iy = iy + 1) {
+            for (var ix = 0; ix < 2; ix = ix + 1) {
+                let duv = vec2<f32>(f32(ix) - 0.5, f32(iy) - 0.5) * step;
+                let tap_z = clamp(cmp_z + clamp(duv.x * dz_du + duv.y * dz_dv, -0.004, 0.004), 0.0, 1.0);
+                sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + duv, cascade_idx, tap_z);
+                wsum = wsum + 1.0;
+            }
+        }
+    } else if taps <= 12 {
+        let step = texel * 1.10;
+        for (var iy = -1; iy <= 1; iy = iy + 1) {
+            let wy = select(1.0, 2.0, iy == 0);
+            for (var ix = -1; ix <= 1; ix = ix + 1) {
+                let wx = select(1.0, 2.0, ix == 0);
+                let w = wx * wy;
+                let duv = vec2<f32>(f32(ix), f32(iy)) * step;
+                let tap_z = clamp(cmp_z + clamp(duv.x * dz_du + duv.y * dz_dv, -0.004, 0.004), 0.0, 1.0);
+                sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + duv, cascade_idx, tap_z) * w;
+                wsum = wsum + w;
+            }
+        }
+    } else {
+        let step = texel * 1.05;
+        for (var iy = 0; iy < 4; iy = iy + 1) {
+            let wy = select(1.0, 2.0, iy == 1 || iy == 2);
+            let oy = f32(iy) - 1.5;
+            for (var ix = 0; ix < 4; ix = ix + 1) {
+                let wx = select(1.0, 2.0, ix == 1 || ix == 2);
+                let ox = f32(ix) - 1.5;
+                let w = wx * wy;
+                let duv = vec2<f32>(ox, oy) * step;
+                let tap_z = clamp(cmp_z + clamp(duv.x * dz_du + duv.y * dz_dv, -0.004, 0.004), 0.0, 1.0);
+                sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + duv, cascade_idx, tap_z) * w;
+                wsum = wsum + w;
+            }
+        }
     }
-    return sum / f32(count);
+    return sum / max(wsum, 1.0);
 }
 
-fn eval_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, cam_dist: f32, pixel_xy: vec2<f32>, soft: bool, taps: i32) -> f32 {
+fn eval_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, ndotl: f32, cam_dist: f32, soft: bool, taps: i32) -> f32 {
     let max_dist = lighting.cascade_splits.w;
     if cam_dist >= max_dist {
         return 1.0;
     }
-    let angle = fract(sin(dot(pixel_xy, vec2<f32>(12.9898, 78.233))) * 43758.5453) * 6.2831853;
     var cascade_idx = 0;
     var split_end = lighting.cascade_splits.x;
     if cam_dist > lighting.cascade_splits.y && lighting.cascade_splits.z > lighting.cascade_splits.y + 0.5 {
@@ -566,13 +578,13 @@ fn eval_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, cam_dist: f32, pixel
         cascade_idx = 1;
         split_end = lighting.cascade_splits.y;
     }
-    var vis = sample_cascade_pcf(world_pos, normal, cascade_idx, soft, taps, angle);
+    var vis = sample_cascade_pcf(world_pos, normal, ndotl, cascade_idx, soft, taps);
     if cascade_idx < 2 {
         let blend_start = split_end * 0.85;
         let next_exists = (cascade_idx == 0 && lighting.cascade_splits.y > lighting.cascade_splits.x + 0.5)
             || (cascade_idx == 1 && lighting.cascade_splits.z > lighting.cascade_splits.y + 0.5);
         if next_exists && cam_dist > blend_start {
-            let next_vis = sample_cascade_pcf(world_pos, normal, cascade_idx + 1, soft, taps, angle);
+            let next_vis = sample_cascade_pcf(world_pos, normal, ndotl, cascade_idx + 1, soft, taps);
             let t = clamp((cam_dist - blend_start) / max(split_end - blend_start, 0.01), 0.0, 1.0);
             vis = mix(vis, next_vis, t);
         }
@@ -620,22 +632,25 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     var rgb = texel.rgb * in.shade;
     if dyn_sun || shadows_on {
+        let l_dir = normalize(lighting.light_dir_strength.xyz);
+        let l_str = lighting.light_dir_strength.w;
+        let ndotl_raw = dot(n, l_dir);
+        let ndotl = max(ndotl_raw, 0.0);
         var shadow_vis = 1.0;
-        if shadows_on {
+        if shadows_on && ndotl_raw > 0.0 {
             let taps = i32(lighting.shadow_params.w + 0.5);
-            shadow_vis = eval_csm_shadow(in.world_pos, n, in.cam_dist, in.clip_pos.xy, soft_on, taps);
+            shadow_vis = eval_csm_shadow(in.world_pos, n, ndotl, in.cam_dist, soft_on, taps);
         }
         if dyn_sun {
-            let l_dir = normalize(lighting.light_dir_strength.xyz);
-            let l_str = lighting.light_dir_strength.w;
-            let ndotl = max(dot(n, l_dir), 0.0);
             let sky_exp = smoothstep(0.08, 0.85, in.shade);
             let direct = lighting.sun_color_ambient_floor.rgb * (ndotl * l_str * shadow_vis * sky_exp);
-            let hemi = 0.72 + 0.28 * n.y;
+            let hemi = mix(0.68, 1.0, n.y * 0.5 + 0.5);
             let amb = lighting.sky_ambient_flags.rgb * (hemi * max(in.shade, 0.08) * lighting.sun_color_ambient_floor.w);
             rgb = texel.rgb * (direct + amb);
         } else {
-            rgb = rgb * mix(0.45, 1.0, shadow_vis);
+            let sun_facing = smoothstep(0.0, 0.20, ndotl_raw);
+            let shadow_tint = mix(vec3<f32>(0.54, 0.57, 0.64), vec3<f32>(1.0), mix(1.0, shadow_vis, sun_facing));
+            rgb = rgb * shadow_tint;
         }
     }
 
@@ -719,32 +734,72 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(x, y, 0.0, 1.0);
 }
 
+fn load_depth(coord: vec2<i32>, dims: vec2<i32>) -> f32 {
+    return textureLoad(opaque_depth_tex, clamp(coord, vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+}
+
+fn world_from_uv_depth(uv: vec2<f32>, depth: f32) -> vec3<f32> {
+    let ndc = vec3<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth);
+    let world_h = lighting.camera_inv_view_proj * vec4<f32>(ndc, 1.0);
+    return world_h.xyz / max(abs(world_h.w), 1e-5);
+}
+
 @fragment
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(pos.xy);
     let dims = vec2<i32>(i32(lighting.screen_params.x), i32(lighting.screen_params.y));
-    let depth = textureLoad(opaque_depth_tex, clamp(coord, vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+    let depth = load_depth(coord, dims);
     if depth >= 0.99998 {
         return vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
 
     let uv = pos.xy * lighting.screen_params.zw;
-    let ndc = vec3<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth);
-    let world_h = lighting.camera_inv_view_proj * vec4<f32>(ndc, 1.0);
-    let world_pos = world_h.xyz / world_h.w;
+    let world_pos = world_from_uv_depth(uv, depth);
     let dist = distance(world_pos, camera.camera_pos.xyz);
-    if dist > 48.0 {
+    if dist > 28.0 {
         return vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
 
+    // Edge-preserving normal reconstruction avoids silhouette edge haloing.
+    let d_l = load_depth(coord + vec2<i32>(-1, 0), dims);
+    let d_r = load_depth(coord + vec2<i32>(1, 0), dims);
+    let d_u = load_depth(coord + vec2<i32>(0, -1), dims);
+    let d_d = load_depth(coord + vec2<i32>(0, 1), dims);
+
+    let px = lighting.screen_params.z;
+    let py = lighting.screen_params.w;
+    let p_dx = select(
+        world_pos - world_from_uv_depth(uv + vec2<f32>(-px, 0.0), d_l),
+        world_from_uv_depth(uv + vec2<f32>(px, 0.0), d_r) - world_pos,
+        abs(d_r - depth) < abs(d_l - depth)
+    );
+    let p_dy = select(
+        world_pos - world_from_uv_depth(uv + vec2<f32>(0.0, -py), d_u),
+        world_from_uv_depth(uv + vec2<f32>(0.0, py), d_d) - world_pos,
+        abs(d_d - depth) < abs(d_u - depth)
+    );
+
+    let raw_n = cross(p_dy, p_dx);
+    let n_unit = select(vec3<f32>(0.0, 1.0, 0.0), normalize(raw_n), dot(raw_n, raw_n) > 1e-10);
+    let view_vec = camera.camera_pos.xyz - world_pos;
+    let n = select(n_unit, -n_unit, dot(n_unit, view_vec) < 0.0);
+
     let l_dir = normalize(lighting.light_dir_strength.xyz);
     let l_str = lighting.light_dir_strength.w;
-    let jitter = fract(sin(dot(pos.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    let ndotl = dot(n, l_dir);
+    if ndotl <= 0.08 {
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    }
+
+    let ign = fract(52.9829189 * fract(dot(pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+    let ray_origin = world_pos + n * (0.03 + dist * 0.002) + l_dir * 0.025;
+    let min_thick = 0.025 + dist * 0.0015;
+    let max_thick = 0.28 + dist * 0.008;
     var occluded = 0.0;
-    let step_len = 0.14;
-    for (var i = 1; i <= 12; i = i + 1) {
-        let t = (f32(i) - 0.5 + jitter * 0.5) * step_len;
-        let sample_world = world_pos + l_dir * t;
+    let step_len = 0.068;
+    for (var i = 1; i <= 8; i = i + 1) {
+        let t = (f32(i) - 0.5 + ign * 0.5) * step_len;
+        let sample_world = ray_origin + l_dir * t;
         let sc = camera.view_proj * vec4<f32>(sample_world, 1.0);
         if sc.w <= 0.001 {
             continue;
@@ -756,15 +811,21 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
         let s_coord = clamp(vec2<i32>(s_uv * lighting.screen_params.xy), vec2<i32>(0), dims - vec2<i32>(1));
         let scene_z = textureLoad(opaque_depth_tex, s_coord, 0).r;
-        let dz = s_ndc.z - scene_z;
-        if dz > 0.00004 && dz < 0.015 {
-            occluded = 1.0;
-            break;
+        if scene_z < 0.99998 && s_ndc.z > scene_z {
+            let scene_world = world_from_uv_depth(s_uv, scene_z);
+            let ray_dist = distance(sample_world, camera.camera_pos.xyz);
+            let scene_dist = distance(scene_world, camera.camera_pos.xyz);
+            let depth_diff = ray_dist - scene_dist;
+            if depth_diff > min_thick && depth_diff < max_thick {
+                occluded = max(occluded, 1.0 - f32(i) / 9.0);
+                break;
+            }
         }
     }
 
-    let dist_fade = 1.0 - smoothstep(28.0, 48.0, dist);
-    let shadow_factor = 1.0 - occluded * 0.42 * l_str * dist_fade;
+    let ndotl_fade = smoothstep(0.08, 0.28, ndotl);
+    let dist_fade = 1.0 - smoothstep(14.0, 28.0, dist);
+    let shadow_factor = 1.0 - occluded * 0.26 * l_str * dist_fade * ndotl_fade;
     return vec4<f32>(shadow_factor, shadow_factor, shadow_factor, 1.0);
 }
 "#;
@@ -851,19 +912,24 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let l_dir = normalize(lighting.light_dir_strength.xyz);
     let cos_theta = dot(ray_dir, l_dir);
+    let sun_align = smoothstep(0.05, 0.70, cos_theta);
     let g = lighting.volumetric_params.y;
     let g2 = g * g;
     let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.05);
     let mie = (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
-    let phase = mix(0.18, mie, 0.82);
+    let phase = min(mie, 2.2) * sun_align;
+    if phase < 0.001 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
 
     let ign = fract(52.9829189 * fract(dot(in.clip_pos.xy, vec2<f32>(0.06711056, 0.00583715))));
     let step_len = max_dist / f32(steps);
     var accum = 0.0;
     for (var i = 0; i < steps; i = i + 1) {
         let t = (f32(i) + ign) * step_len;
+        let near_fade = smoothstep(3.0, 14.0, t);
         let sample_pos = camera.camera_pos.xyz + ray_dir * t;
-        accum = accum + sample_vol_shadow(sample_pos, t) * step_len;
+        accum = accum + sample_vol_shadow(sample_pos, t) * step_len * near_fade;
     }
 
     let density = lighting.volumetric_params.x;
@@ -1575,8 +1641,8 @@ impl ShadowStage {
                     depth_compare: wgpu::CompareFunction::LessEqual,
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState {
-                        constant: 2,
-                        slope_scale: 1.5,
+                        constant: 1,
+                        slope_scale: 1.0,
                         clamp: 0.0,
                     },
                 }),
@@ -1613,8 +1679,8 @@ impl ShadowStage {
                 depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 1.5,
+                    constant: 1,
+                    slope_scale: 1.0,
                     clamp: 0.0,
                 },
             }),
@@ -2022,9 +2088,9 @@ impl ShadowStage {
         };
         let vol_intensity = match cfg.volumetric_sunlight {
             crate::config::VolumetricQuality::Off => 0.0,
-            crate::config::VolumetricQuality::Low => 0.24,
-            crate::config::VolumetricQuality::Medium => 0.30,
-            crate::config::VolumetricQuality::High => 0.36,
+            crate::config::VolumetricQuality::Low => 0.16,
+            crate::config::VolumetricQuality::Medium => 0.22,
+            crate::config::VolumetricQuality::High => 0.28,
         };
 
         let uniform = LightingShadowUniform {
@@ -2049,8 +2115,8 @@ impl ShadowStage {
             ],
             shadow_params: [
                 1.0 / res.max(1) as f32,
-                0.04,
-                0.0008,
+                0.03,
+                0.00022,
                 pcf_taps,
             ],
             camera_inv_view_proj: inv_vp.to_cols_array_2d(),
@@ -2065,8 +2131,8 @@ impl ShadowStage {
                 cfg.water_reflections.ssr_steps() as f32,
             ],
             volumetric_params: [
-                0.018,
-                0.72,
+                0.012,
+                0.78,
                 vol_intensity,
                 cfg.volumetric_sunlight.ray_steps() as f32,
             ],
@@ -2473,5 +2539,97 @@ mod tests {
         assert!(DEPTH_RESOLVE_4X_WGSL.contains("min(min(d0, d1), min(d2, d3))"));
         assert!(SHADOWED_MODEL_SHADER_WGSL.contains("textureSampleCompareLevel"));
         assert!(VOLUMETRIC_RAYMARCH_WGSL.contains("textureSampleCompareLevel"));
+    }
+
+    #[test]
+    fn cascade_scale_is_rotation_invariant_and_smooth_across_noon() {
+        let mut base_cam = Camera::new(Vec3::new(12.3, 68.5, -40.7));
+        let dir = Vec3::new(0.25, 0.94, 0.0).normalize();
+        let row0_len = |vp: Mat4| {
+            let cols = vp.to_cols_array_2d();
+            Vec3::new(cols[0][0], cols[1][0], cols[2][0]).length()
+        };
+
+        let ref_scale = row0_len(compute_cascade_view_proj(
+            &base_cam,
+            16.0 / 9.0,
+            0.1,
+            40.0,
+            dir,
+            2048,
+        ));
+        for &(yaw, pitch) in &[(0.4, -0.3), (1.7, 0.25), (3.9, 0.6), (-1.2, -0.75)] {
+            base_cam.yaw = yaw;
+            base_cam.pitch = pitch;
+            let s = row0_len(compute_cascade_view_proj(
+                &base_cam,
+                16.0 / 9.0,
+                0.1,
+                40.0,
+                dir,
+                2048,
+            ));
+            assert!(
+                (s - ref_scale).abs() < 1e-6,
+                "cascade scale must be rotation-invariant: expected {ref_scale}, got {s}"
+            );
+        }
+
+        // Passing smoothly across noon in the XY plane (y -> 1.0) must keep row0 smooth without a 90° flip.
+        let mut prev_row0: Option<Vec3> = None;
+        for step in 0..=10 {
+            let x = -0.3 + (step as f32) * 0.06;
+            let y = (1.0 - x * x).sqrt();
+            let sun = Vec3::new(x, y, 0.0);
+            let vp = compute_cascade_view_proj(&base_cam, 16.0 / 9.0, 0.1, 40.0, sun, 2048);
+            let cols = vp.to_cols_array_2d();
+            let row0 = Vec3::new(cols[0][0], cols[1][0], cols[2][0]).normalize();
+            if let Some(prev) = prev_row0 {
+                assert!(
+                    row0.dot(prev) > 0.95,
+                    "cascade orientation flipped across noon: prev={prev:?} row0={row0:?}"
+                );
+            }
+            prev_row0 = Some(row0);
+        }
+    }
+
+    #[test]
+    fn receiver_plane_depth_gradient_matches_cascade_projection() {
+        let cam = Camera::new(Vec3::new(150.0, 68.0, -320.0));
+        let sun = Vec3::new(0.94, 0.34, 0.0).normalize();
+        let vp = compute_cascade_view_proj(&cam, 16.0 / 9.0, 0.1, 40.0, sun, 2048);
+        let cols = vp.to_cols_array_2d();
+        let r0 = Vec3::new(cols[0][0], cols[1][0], cols[2][0]);
+        let r1 = Vec3::new(cols[0][1], cols[1][1], cols[2][1]);
+        let r2 = Vec3::new(cols[0][2], cols[1][2], cols[2][2]);
+        let len0 = r0.length();
+        let len1 = r1.length();
+        let len2 = r2.length();
+        let project = |p: Vec3| -> (f32, f32, f32) {
+            let h = vp * p.extend(1.0);
+            let ndc = h.truncate() / h.w;
+            (ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z)
+        };
+
+        for &(normal, p0, p1) in &[
+            (Vec3::Y, Vec3::new(152.0, 64.0, -318.0), Vec3::new(152.5, 64.0, -317.6)),
+            (Vec3::X, Vec3::new(155.0, 65.0, -315.0), Vec3::new(155.0, 65.4, -314.7)),
+        ] {
+            let nr = normal.dot(r0 / len0);
+            let nu = normal.dot(r1 / len1);
+            let nl = normal.dot(r2 / len2);
+            let denom = if nl >= 0.0 { nl.max(0.18) } else { nl.min(-0.18) };
+            let dz_du = -(nr * 2.0 * len2) / (len0 * denom);
+            let dz_dv = (nu * 2.0 * len2) / (len1 * denom);
+
+            let (u0, v0, z0) = project(p0);
+            let (u1, v1, z1) = project(p1);
+            let pred_z1 = z0 + dz_du * (u1 - u0) + dz_dv * (v1 - v0);
+            assert!(
+                (pred_z1 - z1).abs() < 1e-5,
+                "receiver-plane depth gradient mismatch for normal={normal:?}: pred={pred_z1} actual={z1}"
+            );
+        }
     }
 }

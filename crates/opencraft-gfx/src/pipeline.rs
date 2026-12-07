@@ -284,67 +284,91 @@ struct VertexOutput {
     @location(7) is_cross_f: f32,
 };
 
-fn poisson_offset(i: i32) -> vec2<f32> {
-    switch i {
-        case 0: { return vec2<f32>(-0.94201624, -0.39906216); }
-        case 1: { return vec2<f32>(0.94558609, -0.76890725); }
-        case 2: { return vec2<f32>(-0.094184101, -0.92938870); }
-        case 3: { return vec2<f32>(0.34495938, 0.29387760); }
-        case 4: { return vec2<f32>(-0.91588581, 0.45771432); }
-        case 5: { return vec2<f32>(-0.81544232, -0.87912464); }
-        case 6: { return vec2<f32>(-0.38277543, 0.27676845); }
-        case 7: { return vec2<f32>(0.97484398, 0.75648379); }
-        case 8: { return vec2<f32>(0.44323325, -0.97511554); }
-        case 9: { return vec2<f32>(0.53742981, -0.47373420); }
-        case 10: { return vec2<f32>(-0.26496911, -0.41893023); }
-        case 11: { return vec2<f32>(0.79197514, 0.19090188); }
-        case 12: { return vec2<f32>(-0.24188840, 0.99706507); }
-        case 13: { return vec2<f32>(-0.81409955, 0.91437590); }
-        case 14: { return vec2<f32>(0.19984126, 0.78641367); }
-        default: { return vec2<f32>(0.14383161, -0.14100790); }
-    }
-}
-
-fn sample_cascade_pcf(world_pos: vec3<f32>, normal: vec3<f32>, cascade_idx: i32, soft: bool, taps: i32, rot_angle: f32) -> f32 {
+fn sample_cascade_pcf(world_pos: vec3<f32>, normal: vec3<f32>, ndotl: f32, plane_slope_scale: f32, cascade_idx: i32, soft: bool, taps: i32) -> f32 {
     var vp = lighting.cascade_vp_0;
-    var scale_mul = 1.0;
     if cascade_idx == 1 {
         vp = lighting.cascade_vp_1;
-        scale_mul = 2.0;
     } else if cascade_idx == 2 {
         vp = lighting.cascade_vp_2;
-        scale_mul = 4.0;
     }
-    let biased_pos = world_pos + normal * (lighting.shadow_params.y * scale_mul);
+    let r0 = vec3<f32>(vp[0].x, vp[1].x, vp[2].x);
+    let r1 = vec3<f32>(vp[0].y, vp[1].y, vp[2].y);
+    let r2 = vec3<f32>(vp[0].z, vp[1].z, vp[2].z);
+    let len0 = max(length(r0), 1e-5);
+    let len1 = max(length(r1), 1e-5);
+    let len2 = max(length(r2), 1e-5);
+    let texel = lighting.shadow_params.x;
+    let texel_world = (2.0 * texel) / len0;
+    let normal_bias = texel_world * (0.75 + 0.9 * (1.0 - ndotl));
+    let biased_pos = world_pos + normal * normal_bias;
     let sc = vp * vec4<f32>(biased_pos, 1.0);
     let ndc = sc.xyz / max(sc.w, 1e-5);
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || ndc.z <= 0.0 || ndc.z >= 1.0 {
         return 1.0;
     }
-    let cmp_z = clamp(ndc.z - lighting.shadow_params.z * scale_mul, 0.0, 1.0);
+    let cmp_z = clamp(ndc.z - lighting.shadow_params.z, 0.0, 1.0);
     if !soft || taps <= 1 {
         return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, cascade_idx, cmp_z);
     }
-    let s = sin(rot_angle);
-    let c = cos(rot_angle);
-    let spread = lighting.shadow_params.x * 1.65;
+
+    // Receiver-plane depth bias avoids PCF self-shadowing across angled ground/wall faces.
+    let nr = dot(normal, r0 / len0);
+    let nu = dot(normal, r1 / len1);
+    let nl = dot(normal, r2 / len2);
+    let denom = select(min(nl, -0.18), max(nl, 0.18), nl >= 0.0);
+    let dz_du = (-(nr * 2.0 * len2) / (len0 * denom)) * plane_slope_scale;
+    let dz_dv = ((nu * 2.0 * len2) / (len1 * denom)) * plane_slope_scale;
+
     var sum = 0.0;
-    let count = min(taps, 16);
-    for (var i = 0; i < count; i = i + 1) {
-        let off = poisson_offset(i);
-        let rot = vec2<f32>(off.x * c - off.y * s, off.x * s + off.y * c);
-        sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + rot * spread, cascade_idx, cmp_z);
+    var wsum = 0.0;
+    if taps <= 4 {
+        let step = texel * 1.15;
+        for (var iy = 0; iy < 2; iy = iy + 1) {
+            for (var ix = 0; ix < 2; ix = ix + 1) {
+                let duv = vec2<f32>(f32(ix) - 0.5, f32(iy) - 0.5) * step;
+                let tap_z = clamp(cmp_z + clamp(duv.x * dz_du + duv.y * dz_dv, -0.004, 0.004), 0.0, 1.0);
+                sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + duv, cascade_idx, tap_z);
+                wsum = wsum + 1.0;
+            }
+        }
+    } else if taps <= 12 {
+        let step = texel * 1.10;
+        for (var iy = -1; iy <= 1; iy = iy + 1) {
+            let wy = select(1.0, 2.0, iy == 0);
+            for (var ix = -1; ix <= 1; ix = ix + 1) {
+                let wx = select(1.0, 2.0, ix == 0);
+                let w = wx * wy;
+                let duv = vec2<f32>(f32(ix), f32(iy)) * step;
+                let tap_z = clamp(cmp_z + clamp(duv.x * dz_du + duv.y * dz_dv, -0.004, 0.004), 0.0, 1.0);
+                sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + duv, cascade_idx, tap_z) * w;
+                wsum = wsum + w;
+            }
+        }
+    } else {
+        let step = texel * 1.05;
+        for (var iy = 0; iy < 4; iy = iy + 1) {
+            let wy = select(1.0, 2.0, iy == 1 || iy == 2);
+            let oy = f32(iy) - 1.5;
+            for (var ix = 0; ix < 4; ix = ix + 1) {
+                let wx = select(1.0, 2.0, ix == 1 || ix == 2);
+                let ox = f32(ix) - 1.5;
+                let w = wx * wy;
+                let duv = vec2<f32>(ox, oy) * step;
+                let tap_z = clamp(cmp_z + clamp(duv.x * dz_du + duv.y * dz_dv, -0.004, 0.004), 0.0, 1.0);
+                sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + duv, cascade_idx, tap_z) * w;
+                wsum = wsum + w;
+            }
+        }
     }
-    return sum / f32(count);
+    return sum / max(wsum, 1.0);
 }
 
-fn eval_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, cam_dist: f32, pixel_xy: vec2<f32>, soft: bool, taps: i32) -> f32 {
+fn eval_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, ndotl: f32, plane_slope_scale: f32, cam_dist: f32, soft: bool, taps: i32) -> f32 {
     let max_dist = lighting.cascade_splits.w;
     if cam_dist >= max_dist {
         return 1.0;
     }
-    let angle = fract(sin(dot(pixel_xy, vec2<f32>(12.9898, 78.233))) * 43758.5453) * 6.2831853;
     var cascade_idx = 0;
     var split_end = lighting.cascade_splits.x;
     if cam_dist > lighting.cascade_splits.y && lighting.cascade_splits.z > lighting.cascade_splits.y + 0.5 {
@@ -354,13 +378,13 @@ fn eval_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, cam_dist: f32, pixel
         cascade_idx = 1;
         split_end = lighting.cascade_splits.y;
     }
-    var vis = sample_cascade_pcf(world_pos, normal, cascade_idx, soft, taps, angle);
+    var vis = sample_cascade_pcf(world_pos, normal, ndotl, plane_slope_scale, cascade_idx, soft, taps);
     if cascade_idx < 2 {
         let blend_start = split_end * 0.85;
         let next_exists = (cascade_idx == 0 && lighting.cascade_splits.y > lighting.cascade_splits.x + 0.5)
             || (cascade_idx == 1 && lighting.cascade_splits.z > lighting.cascade_splits.y + 0.5);
         if next_exists && cam_dist > blend_start {
-            let next_vis = sample_cascade_pcf(world_pos, normal, cascade_idx + 1, soft, taps, angle);
+            let next_vis = sample_cascade_pcf(world_pos, normal, ndotl, plane_slope_scale, cascade_idx + 1, soft, taps);
             let t = clamp((cam_dist - blend_start) / max(split_end - blend_start, 0.01), 0.0, 1.0);
             vis = mix(vis, next_vis, t);
         }
@@ -554,31 +578,34 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var lit_rgb = tex_color.rgb * in.light;
     if dyn_sun || shadows_on {
         let n = normalize(in.world_normal);
+        let l_dir = normalize(lighting.light_dir_strength.xyz);
+        let l_str = lighting.light_dir_strength.w;
+        let ndotl_raw = dot(n, l_dir);
+        var ndotl = max(ndotl_raw, 0.0);
+        if in.is_cross_f > 0.5 {
+            let v_dir = normalize(camera.camera_pos.xyz - in.world_pos);
+            let backlit = pow(clamp(dot(-v_dir, l_dir), 0.0, 1.0), 3.0) * 0.45;
+            ndotl = max(0.55, ndotl) + backlit;
+        }
         var shadow_vis = 1.0;
-        if shadows_on {
+        if shadows_on && (ndotl_raw > 0.0 || in.is_cross_f > 0.5) {
             let taps = i32(lighting.shadow_params.w + 0.5);
-            shadow_vis = eval_csm_shadow(in.world_pos, n, in.cam_dist, in.clip_pos.xy, soft_on, taps);
+            let slope_scale = select(1.0, 0.0, in.is_cross_f > 0.5);
+            shadow_vis = eval_csm_shadow(in.world_pos, n, ndotl, slope_scale, in.cam_dist, soft_on, taps);
         }
 
         if dyn_sun {
-            let l_dir = normalize(lighting.light_dir_strength.xyz);
-            let l_str = lighting.light_dir_strength.w;
             let sky_light = in.ao_sky.y;
             let ao = in.ao_sky.x;
             let sky_exp = smoothstep(0.10, 0.85, sky_light);
-
-            var ndotl = max(dot(n, l_dir), 0.0);
-            if in.is_cross_f > 0.5 {
-                let v_dir = normalize(camera.camera_pos.xyz - in.world_pos);
-                let backlit = pow(clamp(dot(-v_dir, l_dir), 0.0, 1.0), 3.0) * 0.45;
-                ndotl = max(0.55, ndotl) + backlit;
-            }
             let direct = lighting.sun_color_ambient_floor.rgb * (ndotl * l_str * shadow_vis * sky_exp);
-            let hemi = 0.72 + 0.28 * n.y;
+            let hemi = mix(0.68, 1.0, n.y * 0.5 + 0.5);
             let amb = lighting.sky_ambient_flags.rgb * (hemi * ao * max(sky_light, 0.06) * lighting.sun_color_ambient_floor.w);
             lit_rgb = tex_color.rgb * (direct + amb);
         } else {
-            lit_rgb = lit_rgb * mix(0.42, 1.0, shadow_vis);
+            let sun_facing = select(smoothstep(0.0, 0.20, ndotl_raw), 1.0, in.is_cross_f > 0.5);
+            let shadow_tint = mix(vec3<f32>(0.54, 0.57, 0.64), vec3<f32>(1.0), mix(1.0, shadow_vis, sun_facing));
+            lit_rgb = lit_rgb * shadow_tint;
         }
     }
 
@@ -671,50 +698,112 @@ fn face_sun_factor(face_dir: u32) -> f32 {
     }
 }
 
-fn water_wave_height(p: vec2<f32>, t: f32) -> f32 {
-    let w1 = sin(p.x * 1.4 + p.y * 0.9 + t * 2.1) * 0.040;
-    let w2 = cos(p.x * 2.7 - p.y * 2.3 + t * 2.9) * 0.024;
-    let w3 = sin(p.x * 5.3 + p.y * 4.8 - t * 3.7) * 0.012;
-    let w4 = cos(p.x * 9.7 - p.y * 8.4 + t * 4.6) * 0.006;
-    return w1 + w2 + w3 + w4;
+fn world_pos_from_uv_depth(uv: vec2<f32>, depth: f32) -> vec3<f32> {
+    let ndc = vec3<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth);
+    let world_h = lighting.camera_inv_view_proj * vec4<f32>(ndc, 1.0);
+    return world_h.xyz / max(abs(world_h.w), 1e-5);
 }
 
-fn water_wave_normal(base_n: vec3<f32>, world_pos: vec3<f32>, t: f32) -> vec3<f32> {
+fn water_wave_normal(base_n: vec3<f32>, world_pos: vec3<f32>, t: f32, foot: f32, cam_dist: f32) -> vec3<f32> {
     if abs(base_n.y) < 0.5 {
         return base_n;
     }
-    let eps = 0.06;
-    let h0 = water_wave_height(world_pos.xz, t);
-    let hx = water_wave_height(world_pos.xz + vec2<f32>(eps, 0.0), t);
-    let hz = water_wave_height(world_pos.xz + vec2<f32>(0.0, eps), t);
-    return normalize(vec3<f32>(h0 - hx, eps, h0 - hz));
+    let p = world_pos.xz;
+    let dist_atten = 1.0 - smoothstep(60.0, 160.0, cam_dist);
+    if dist_atten <= 0.001 {
+        return base_n;
+    }
+
+    // 5 non-orthogonal wave octaves with irrational direction/frequency ratios +
+    // Nyquist band-limiting per pixel footprint to prevent distant Moire/grid artifacts.
+    var grad = vec2<f32>(0.0, 0.0);
+
+    let d1 = vec2<f32>(0.860, 0.510);
+    let k1 = 0.75;
+    let ph1 = dot(d1, p) * k1 + t * 1.45;
+    let a1 = 0.022 * (1.0 - smoothstep(0.18, 0.55, foot * k1 * 0.5));
+    grad = grad + d1 * (a1 * k1 * cos(ph1));
+
+    let d2 = vec2<f32>(-0.370, 0.929);
+    let k2 = 1.35;
+    let ph2 = dot(d2, p) * k2 - t * 1.95;
+    let a2 = 0.014 * (1.0 - smoothstep(0.18, 0.55, foot * k2 * 0.5));
+    grad = grad + d2 * (a2 * k2 * cos(ph2));
+
+    let warp = vec2<f32>(sin(ph1), cos(ph2)) * 0.14;
+
+    let d3 = vec2<f32>(0.971, -0.240);
+    let k3 = 2.30;
+    let ph3 = dot(d3, p) * k3 + dot(d3, warp) + t * 2.55;
+    let a3 = 0.009 * (1.0 - smoothstep(0.18, 0.55, foot * k3 * 0.5));
+    grad = grad + d3 * (a3 * k3 * cos(ph3));
+
+    let d4 = vec2<f32>(-0.782, -0.623);
+    let k4 = 3.90;
+    let ph4 = dot(d4, p) * k4 + dot(d4, warp) - t * 3.25;
+    let a4 = 0.0055 * (1.0 - smoothstep(0.18, 0.55, foot * k4 * 0.5));
+    grad = grad + d4 * (a4 * k4 * cos(ph4));
+
+    let d5 = vec2<f32>(0.210, -0.978);
+    let k5 = 6.40;
+    let ph5 = dot(d5, p) * k5 - dot(d5, warp) + t * 4.05;
+    let a5 = 0.003 * (1.0 - smoothstep(0.18, 0.55, foot * k5 * 0.5));
+    grad = grad + d5 * (a5 * k5 * cos(ph5));
+
+    grad = grad * dist_atten;
+    return normalize(vec3<f32>(-grad.x, 1.0, -grad.y));
 }
 
-fn sample_water_shadow(world_pos: vec3<f32>, cam_dist: f32) -> f32 {
+fn sample_water_shadow(world_pos: vec3<f32>, normal: vec3<f32>, cam_dist: f32, soft: bool) -> f32 {
     let max_dist = lighting.cascade_splits.w;
     if cam_dist >= max_dist {
         return 1.0;
     }
     var vp = lighting.cascade_vp_0;
     var c_idx = 0;
-    var scale_mul = 1.0;
     if cam_dist > lighting.cascade_splits.y && lighting.cascade_splits.z > lighting.cascade_splits.y + 0.5 {
         vp = lighting.cascade_vp_2;
         c_idx = 2;
-        scale_mul = 4.0;
     } else if cam_dist > lighting.cascade_splits.x && lighting.cascade_splits.y > lighting.cascade_splits.x + 0.5 {
         vp = lighting.cascade_vp_1;
         c_idx = 1;
-        scale_mul = 2.0;
     }
-    let sc = vp * vec4<f32>(world_pos + vec3<f32>(0.0, 0.05 * scale_mul, 0.0), 1.0);
+    let r0 = vec3<f32>(vp[0].x, vp[1].x, vp[2].x);
+    let r1 = vec3<f32>(vp[0].y, vp[1].y, vp[2].y);
+    let r2 = vec3<f32>(vp[0].z, vp[1].z, vp[2].z);
+    let len0 = max(length(r0), 1e-5);
+    let len1 = max(length(r1), 1e-5);
+    let len2 = max(length(r2), 1e-5);
+    let texel = lighting.shadow_params.x;
+    let texel_world = (2.0 * texel) / len0;
+    let biased_pos = world_pos + normal * (texel_world * 0.75);
+    let sc = vp * vec4<f32>(biased_pos, 1.0);
     let ndc = sc.xyz / max(sc.w, 1e-5);
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || ndc.z <= 0.0 || ndc.z >= 1.0 {
         return 1.0;
     }
-    let cmp_z = clamp(ndc.z - lighting.shadow_params.z * scale_mul, 0.0, 1.0);
-    let vis = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, c_idx, cmp_z);
+    let cmp_z = clamp(ndc.z - lighting.shadow_params.z, 0.0, 1.0);
+    var vis = 0.0;
+    if soft {
+        let nr = dot(normal, r0 / len0);
+        let nu = dot(normal, r1 / len1);
+        let nl = dot(normal, r2 / len2);
+        let denom = select(min(nl, -0.18), max(nl, 0.18), nl >= 0.0);
+        let dz_du = -(nr * 2.0 * len2) / (len0 * denom);
+        let dz_dv = (nu * 2.0 * len2) / (len1 * denom);
+        let step = texel * 1.15;
+        for (var iy = 0; iy < 2; iy = iy + 1) {
+            for (var ix = 0; ix < 2; ix = ix + 1) {
+                let duv = vec2<f32>(f32(ix) - 0.5, f32(iy) - 0.5) * step;
+                let tap_z = clamp(cmp_z + clamp(duv.x * dz_du + duv.y * dz_dv, -0.004, 0.004), 0.0, 1.0);
+                vis = vis + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + duv, c_idx, tap_z);
+            }
+        }
+        vis = vis * 0.25;
+    } else {
+        vis = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, c_idx, cmp_z);
+    }
     return mix(vis, 1.0, smoothstep(max_dist * 0.85, max_dist, cam_dist));
 }
 
@@ -843,9 +932,13 @@ fn vs_main(
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    // Screen-space pixel footprint must be evaluated unconditionally before any branch.
+    let water_foot = max(length(dpdx(in.world_pos.xz)), length(dpdy(in.world_pos.xz)));
+
     let flags = u32(max(lighting.sky_ambient_flags.w, 0.0) + 0.5);
     let dyn_sun = (flags & 1u) != 0u;
     let shadows_on = (flags & 2u) != 0u;
+    let soft_on = (flags & 4u) != 0u;
     let refl_on = (flags & 128u) != 0u;
     let ssr_on = (flags & 256u) != 0u;
 
@@ -863,14 +956,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(final_rgb, final_alpha);
     }
 
+    let base_n = normalize(in.world_normal);
     var shadow_vis = 1.0;
     if shadows_on {
-        shadow_vis = sample_water_shadow(in.world_pos, in.cam_dist);
+        shadow_vis = sample_water_shadow(in.world_pos, base_n, in.cam_dist, soft_on);
     }
 
     if !refl_on {
         let base = vec4<f32>(0.15, 0.35, 0.70, 0.65);
-        let water_rgb = base.rgb * in.light * mix(0.45, 1.0, shadow_vis);
+        let shadow_tint = mix(vec3<f32>(0.54, 0.57, 0.64), vec3<f32>(1.0), shadow_vis);
+        let water_rgb = base.rgb * in.light * shadow_tint;
         let final_rgb = mix(water_rgb, camera.fog_color.rgb, fog);
         let final_alpha = base.a * (1.0 - fog);
         return vec4<f32>(final_rgb, final_alpha);
@@ -880,14 +975,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let pixel_coord = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
     let bg_depth = textureLoad(opaque_depth_tex, pixel_coord, 0).r;
     let pixel_uv = in.clip_pos.xy * lighting.screen_params.zw;
-    let bg_ndc = vec3<f32>(pixel_uv.x * 2.0 - 1.0, 1.0 - pixel_uv.y * 2.0, min(bg_depth, 0.99995));
-    let bg_h = lighting.camera_inv_view_proj * vec4<f32>(bg_ndc, 1.0);
-    let bg_world = bg_h.xyz / bg_h.w;
+    let bg_world = world_pos_from_uv_depth(pixel_uv, min(bg_depth, 0.99995));
     let thickness = clamp(distance(bg_world, camera.camera_pos.xyz) - in.cam_dist, 0.0, 24.0);
 
-    let wave_n = water_wave_normal(normalize(in.world_normal), in.world_pos, lighting.water_params.x);
+    let wave_n = water_wave_normal(base_n, in.world_pos, lighting.water_params.x, water_foot, in.cam_dist);
     let view_dir = normalize(camera.camera_pos.xyz - in.world_pos);
-    let refl_dir = reflect(-view_dir, wave_n);
+    let refl_n = normalize(mix(base_n, wave_n, 0.65));
+    let refl_dir = reflect(-view_dir, refl_n);
     let l_dir = normalize(lighting.light_dir_strength.xyz);
     let l_str = lighting.light_dir_strength.w;
     let sky_exp = smoothstep(0.10, 0.85, in.sky_light);
@@ -899,14 +993,19 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let body_lit = body_base * (lighting.sky_ambient_flags.rgb * lighting.sun_color_ambient_floor.w + lighting.sun_color_ambient_floor.rgb * (max(dot(wave_n, l_dir), 0.0) * l_str * shadow_vis * sky_exp * 0.55));
 
     var refl_rgb = sky_reflection_color(refl_dir, l_dir, l_str * sky_exp);
-    if ssr_on && refl_dir.y > -0.35 && in.cam_dist < 180.0 {
+    if ssr_on && refl_dir.y > -0.25 && in.cam_dist < 130.0 && water_foot < 1.0 {
         let steps = max(i32(lighting.water_params.w + 0.5), 16);
-        let step_world = select(0.95, 0.55, steps > 32);
-        var prev_pos = in.world_pos;
+        let base_step = select(0.55, 0.35, steps > 32);
+        let ign = fract(52.9829189 * fract(dot(in.clip_pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+        var ray_t = 0.12 + ign * base_step * 0.6;
+        var prev_pos = in.world_pos + refl_dir * ray_t;
         var hit_uv = vec2<f32>(-1.0, -1.0);
+        var hit_frac = 1.0;
         var hit_found = false;
         for (var i = 1; i <= steps; i = i + 1) {
-            let march_pos = in.world_pos + refl_dir * (f32(i) * step_world + 0.15);
+            let step_len = base_step * (1.0 + f32(i) * 0.10);
+            ray_t = ray_t + step_len;
+            let march_pos = in.world_pos + refl_dir * ray_t;
             let sc = camera.view_proj * vec4<f32>(march_pos, 1.0);
             if sc.w <= 0.01 {
                 break;
@@ -918,37 +1017,62 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             }
             let s_coord = clamp(vec2<i32>(s_uv * lighting.screen_params.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
             let scene_z = textureLoad(opaque_depth_tex, s_coord, 0).r;
-            if scene_z < 0.99995 && s_ndc.z > scene_z && (s_ndc.z - scene_z) < 0.025 {
-                var lo = prev_pos;
-                var hi = march_pos;
-                if steps > 32 {
-                    for (var b = 0; b < 4; b = b + 1) {
+            if scene_z < 0.99995 && s_ndc.z > scene_z {
+                let scene_world = world_pos_from_uv_depth(s_uv, scene_z);
+                let ray_dist = distance(march_pos, camera.camera_pos.xyz);
+                let scene_dist = distance(scene_world, camera.camera_pos.xyz);
+                let depth_diff = ray_dist - scene_dist;
+                let max_thick = clamp(step_len * 1.8 + ray_dist * 0.015, 0.45, 3.5);
+                if depth_diff > 0.0 && depth_diff < max_thick && scene_world.y >= in.world_pos.y - 0.15 {
+                    var lo = prev_pos;
+                    var hi = march_pos;
+                    let bin_iters = select(3, 5, steps > 32);
+                    var cand_uv = s_uv;
+                    for (var b = 0; b < bin_iters; b = b + 1) {
                         let mid = (lo + hi) * 0.5;
                         let mc = camera.view_proj * vec4<f32>(mid, 1.0);
                         let m_ndc = mc.xyz / max(mc.w, 1e-4);
                         let m_uv = vec2<f32>(m_ndc.x * 0.5 + 0.5, 0.5 - m_ndc.y * 0.5);
+                        if m_uv.x < 0.0 || m_uv.x >= 1.0 || m_uv.y < 0.0 || m_uv.y >= 1.0 {
+                            hi = mid;
+                            continue;
+                        }
                         let m_coord = clamp(vec2<i32>(m_uv * lighting.screen_params.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
                         let m_z = textureLoad(opaque_depth_tex, m_coord, 0).r;
                         if m_ndc.z > m_z {
                             hi = mid;
-                            hit_uv = m_uv;
+                            cand_uv = m_uv;
                         } else {
                             lo = mid;
                         }
                     }
-                } else {
-                    hit_uv = s_uv;
+                    if cand_uv.x >= 0.0 && cand_uv.x < 1.0 && cand_uv.y >= 0.0 && cand_uv.y < 1.0 {
+                        let ref_coord = clamp(vec2<i32>(cand_uv * lighting.screen_params.xy), vec2<i32>(0), full_dims - vec2<i32>(1));
+                        let ref_z = textureLoad(opaque_depth_tex, ref_coord, 0).r;
+                        if ref_z < 0.99995 {
+                            let ref_world = world_pos_from_uv_depth(cand_uv, ref_z);
+                            let ref_ray_dist = distance(hi, camera.camera_pos.xyz);
+                            let ref_scene_dist = distance(ref_world, camera.camera_pos.xyz);
+                            if ref_world.y >= in.world_pos.y - 0.15 && abs(ref_ray_dist - ref_scene_dist) < max_thick {
+                                hit_uv = cand_uv;
+                                hit_frac = f32(i) / f32(steps);
+                                hit_found = true;
+                            }
+                        }
+                    }
+                    break;
                 }
-                hit_found = true;
-                break;
             }
             prev_pos = march_pos;
         }
         if hit_found && hit_uv.x >= 0.0 && hit_uv.x <= 1.0 && hit_uv.y >= 0.0 && hit_uv.y <= 1.0 {
             let edge = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
             let edge_fade = smoothstep(0.0, 0.14, edge);
+            let dist_fade = 1.0 - smoothstep(45.0, 130.0, in.cam_dist);
+            let foot_fade = 1.0 - smoothstep(0.25, 1.0, water_foot);
+            let march_fade = 1.0 - smoothstep(0.75, 1.0, hit_frac);
             let ssr_sample = textureSampleLevel(opaque_color_tex, linear_clamp_sampler, hit_uv, 0.0).rgb;
-            refl_rgb = mix(refl_rgb, ssr_sample, edge_fade * 0.88);
+            refl_rgb = mix(refl_rgb, ssr_sample, edge_fade * dist_fade * foot_fade * march_fade * 0.88);
         }
     }
 
@@ -956,7 +1080,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let fresnel = 0.03 + 0.97 * pow(1.0 - ndotv, 5.0);
     let h_dir = normalize(l_dir + view_dir);
     let ndoth = max(dot(wave_n, h_dir), 0.0);
-    let spec = pow(ndoth, 180.0) * 1.45 * shadow_vis * l_str * sky_exp;
+    let spec_rough = clamp(0.05 + water_foot * 0.45 + smoothstep(24.0, 140.0, in.cam_dist) * 0.25, 0.05, 0.55);
+    let spec_exp = mix(180.0, 18.0, spec_rough);
+    let spec_norm = (spec_exp + 2.0) / 182.0;
+    let spec = pow(ndoth, spec_exp) * 1.35 * spec_norm * shadow_vis * l_str * sky_exp;
 
     let water_rgb = mix(body_lit, refl_rgb, clamp(fresnel * 1.15, 0.04, 0.95)) + lighting.sun_color_ambient_floor.rgb * spec;
     let water_alpha = clamp(mix(0.42, 0.88, depth_t) + fresnel * 0.30, 0.42, 0.94);
@@ -1023,67 +1150,91 @@ struct VertexOutput {
     @location(7) is_cross_f: f32,
 };
 
-fn poisson_offset(i: i32) -> vec2<f32> {
-    switch i {
-        case 0: { return vec2<f32>(-0.94201624, -0.39906216); }
-        case 1: { return vec2<f32>(0.94558609, -0.76890725); }
-        case 2: { return vec2<f32>(-0.094184101, -0.92938870); }
-        case 3: { return vec2<f32>(0.34495938, 0.29387760); }
-        case 4: { return vec2<f32>(-0.91588581, 0.45771432); }
-        case 5: { return vec2<f32>(-0.81544232, -0.87912464); }
-        case 6: { return vec2<f32>(-0.38277543, 0.27676845); }
-        case 7: { return vec2<f32>(0.97484398, 0.75648379); }
-        case 8: { return vec2<f32>(0.44323325, -0.97511554); }
-        case 9: { return vec2<f32>(0.53742981, -0.47373420); }
-        case 10: { return vec2<f32>(-0.26496911, -0.41893023); }
-        case 11: { return vec2<f32>(0.79197514, 0.19090188); }
-        case 12: { return vec2<f32>(-0.24188840, 0.99706507); }
-        case 13: { return vec2<f32>(-0.81409955, 0.91437590); }
-        case 14: { return vec2<f32>(0.19984126, 0.78641367); }
-        default: { return vec2<f32>(0.14383161, -0.14100790); }
-    }
-}
-
-fn sample_cascade_pcf(world_pos: vec3<f32>, normal: vec3<f32>, cascade_idx: i32, soft: bool, taps: i32, rot_angle: f32) -> f32 {
+fn sample_cascade_pcf(world_pos: vec3<f32>, normal: vec3<f32>, ndotl: f32, plane_slope_scale: f32, cascade_idx: i32, soft: bool, taps: i32) -> f32 {
     var vp = lighting.cascade_vp_0;
-    var scale_mul = 1.0;
     if cascade_idx == 1 {
         vp = lighting.cascade_vp_1;
-        scale_mul = 2.0;
     } else if cascade_idx == 2 {
         vp = lighting.cascade_vp_2;
-        scale_mul = 4.0;
     }
-    let biased_pos = world_pos + normal * (lighting.shadow_params.y * scale_mul);
+    let r0 = vec3<f32>(vp[0].x, vp[1].x, vp[2].x);
+    let r1 = vec3<f32>(vp[0].y, vp[1].y, vp[2].y);
+    let r2 = vec3<f32>(vp[0].z, vp[1].z, vp[2].z);
+    let len0 = max(length(r0), 1e-5);
+    let len1 = max(length(r1), 1e-5);
+    let len2 = max(length(r2), 1e-5);
+    let texel = lighting.shadow_params.x;
+    let texel_world = (2.0 * texel) / len0;
+    let normal_bias = texel_world * (0.75 + 0.9 * (1.0 - ndotl));
+    let biased_pos = world_pos + normal * normal_bias;
     let sc = vp * vec4<f32>(biased_pos, 1.0);
     let ndc = sc.xyz / max(sc.w, 1e-5);
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || ndc.z <= 0.0 || ndc.z >= 1.0 {
         return 1.0;
     }
-    let cmp_z = clamp(ndc.z - lighting.shadow_params.z * scale_mul, 0.0, 1.0);
+    let cmp_z = clamp(ndc.z - lighting.shadow_params.z, 0.0, 1.0);
     if !soft || taps <= 1 {
         return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, cascade_idx, cmp_z);
     }
-    let s = sin(rot_angle);
-    let c = cos(rot_angle);
-    let spread = lighting.shadow_params.x * 1.65;
+
+    // Receiver-plane depth bias avoids PCF self-shadowing across angled ground/wall faces.
+    let nr = dot(normal, r0 / len0);
+    let nu = dot(normal, r1 / len1);
+    let nl = dot(normal, r2 / len2);
+    let denom = select(min(nl, -0.18), max(nl, 0.18), nl >= 0.0);
+    let dz_du = (-(nr * 2.0 * len2) / (len0 * denom)) * plane_slope_scale;
+    let dz_dv = ((nu * 2.0 * len2) / (len1 * denom)) * plane_slope_scale;
+
     var sum = 0.0;
-    let count = min(taps, 16);
-    for (var i = 0; i < count; i = i + 1) {
-        let off = poisson_offset(i);
-        let rot = vec2<f32>(off.x * c - off.y * s, off.x * s + off.y * c);
-        sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + rot * spread, cascade_idx, cmp_z);
+    var wsum = 0.0;
+    if taps <= 4 {
+        let step = texel * 1.15;
+        for (var iy = 0; iy < 2; iy = iy + 1) {
+            for (var ix = 0; ix < 2; ix = ix + 1) {
+                let duv = vec2<f32>(f32(ix) - 0.5, f32(iy) - 0.5) * step;
+                let tap_z = clamp(cmp_z + clamp(duv.x * dz_du + duv.y * dz_dv, -0.004, 0.004), 0.0, 1.0);
+                sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + duv, cascade_idx, tap_z);
+                wsum = wsum + 1.0;
+            }
+        }
+    } else if taps <= 12 {
+        let step = texel * 1.10;
+        for (var iy = -1; iy <= 1; iy = iy + 1) {
+            let wy = select(1.0, 2.0, iy == 0);
+            for (var ix = -1; ix <= 1; ix = ix + 1) {
+                let wx = select(1.0, 2.0, ix == 0);
+                let w = wx * wy;
+                let duv = vec2<f32>(f32(ix), f32(iy)) * step;
+                let tap_z = clamp(cmp_z + clamp(duv.x * dz_du + duv.y * dz_dv, -0.004, 0.004), 0.0, 1.0);
+                sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + duv, cascade_idx, tap_z) * w;
+                wsum = wsum + w;
+            }
+        }
+    } else {
+        let step = texel * 1.05;
+        for (var iy = 0; iy < 4; iy = iy + 1) {
+            let wy = select(1.0, 2.0, iy == 1 || iy == 2);
+            let oy = f32(iy) - 1.5;
+            for (var ix = 0; ix < 4; ix = ix + 1) {
+                let wx = select(1.0, 2.0, ix == 1 || ix == 2);
+                let ox = f32(ix) - 1.5;
+                let w = wx * wy;
+                let duv = vec2<f32>(ox, oy) * step;
+                let tap_z = clamp(cmp_z + clamp(duv.x * dz_du + duv.y * dz_dv, -0.004, 0.004), 0.0, 1.0);
+                sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + duv, cascade_idx, tap_z) * w;
+                wsum = wsum + w;
+            }
+        }
     }
-    return sum / f32(count);
+    return sum / max(wsum, 1.0);
 }
 
-fn eval_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, cam_dist: f32, pixel_xy: vec2<f32>, soft: bool, taps: i32) -> f32 {
+fn eval_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, ndotl: f32, plane_slope_scale: f32, cam_dist: f32, soft: bool, taps: i32) -> f32 {
     let max_dist = lighting.cascade_splits.w;
     if cam_dist >= max_dist {
         return 1.0;
     }
-    let angle = fract(sin(dot(pixel_xy, vec2<f32>(12.9898, 78.233))) * 43758.5453) * 6.2831853;
     var cascade_idx = 0;
     var split_end = lighting.cascade_splits.x;
     if cam_dist > lighting.cascade_splits.y && lighting.cascade_splits.z > lighting.cascade_splits.y + 0.5 {
@@ -1093,13 +1244,13 @@ fn eval_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, cam_dist: f32, pixel
         cascade_idx = 1;
         split_end = lighting.cascade_splits.y;
     }
-    var vis = sample_cascade_pcf(world_pos, normal, cascade_idx, soft, taps, angle);
+    var vis = sample_cascade_pcf(world_pos, normal, ndotl, plane_slope_scale, cascade_idx, soft, taps);
     if cascade_idx < 2 {
         let blend_start = split_end * 0.85;
         let next_exists = (cascade_idx == 0 && lighting.cascade_splits.y > lighting.cascade_splits.x + 0.5)
             || (cascade_idx == 1 && lighting.cascade_splits.z > lighting.cascade_splits.y + 0.5);
         if next_exists && cam_dist > blend_start {
-            let next_vis = sample_cascade_pcf(world_pos, normal, cascade_idx + 1, soft, taps, angle);
+            let next_vis = sample_cascade_pcf(world_pos, normal, ndotl, plane_slope_scale, cascade_idx + 1, soft, taps);
             let t = clamp((cam_dist - blend_start) / max(split_end - blend_start, 0.01), 0.0, 1.0);
             vis = mix(vis, next_vis, t);
         }
@@ -1275,24 +1426,28 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var lit_rgb = tex_color.rgb * in.light;
     if dyn_sun || shadows_on || refl_on {
         let n = normalize(in.world_normal);
-        var shadow_vis = 1.0;
-        if shadows_on {
-            let taps = i32(lighting.shadow_params.w + 0.5);
-            shadow_vis = eval_csm_shadow(in.world_pos, n, in.cam_dist, in.clip_pos.xy, soft_on, taps);
-        }
         let l_dir = normalize(lighting.light_dir_strength.xyz);
         let l_str = lighting.light_dir_strength.w;
+        let ndotl_raw = dot(n, l_dir);
+        let ndotl = max(ndotl_raw, 0.0);
+        var shadow_vis = 1.0;
+        if shadows_on && ndotl_raw > 0.0 {
+            let taps = i32(lighting.shadow_params.w + 0.5);
+            let slope_scale = select(1.0, 0.0, in.is_cross_f > 0.5);
+            shadow_vis = eval_csm_shadow(in.world_pos, n, ndotl, slope_scale, in.cam_dist, soft_on, taps);
+        }
         if dyn_sun {
             let sky_light = in.ao_sky.y;
             let ao = in.ao_sky.x;
             let sky_exp = smoothstep(0.10, 0.85, sky_light);
-            let ndotl = max(dot(n, l_dir), 0.0);
             let direct = lighting.sun_color_ambient_floor.rgb * (ndotl * l_str * shadow_vis * sky_exp);
-            let hemi = 0.72 + 0.28 * n.y;
+            let hemi = mix(0.68, 1.0, n.y * 0.5 + 0.5);
             let amb = lighting.sky_ambient_flags.rgb * (hemi * ao * max(sky_light, 0.06) * lighting.sun_color_ambient_floor.w);
             lit_rgb = tex_color.rgb * (direct + amb);
         } else if shadows_on {
-            lit_rgb = lit_rgb * mix(0.45, 1.0, shadow_vis);
+            let sun_facing = smoothstep(0.0, 0.20, ndotl_raw);
+            let shadow_tint = mix(vec3<f32>(0.54, 0.57, 0.64), vec3<f32>(1.0), mix(1.0, shadow_vis, sun_facing));
+            lit_rgb = lit_rgb * shadow_tint;
         }
         if refl_on || dyn_sun {
             let v_dir = normalize(camera.camera_pos.xyz - in.world_pos);
@@ -3782,6 +3937,12 @@ mod tests {
         validator
             .validate(&overlay_mod)
             .expect("OVERLAY_SHADER_WGSL validates");
+
+        assert!(
+            WATER_SHADER_WGSL.contains("dpdx(in.world_pos.xz)")
+                && WATER_SHADER_WGSL.contains("dpdy(in.world_pos.xz)"),
+            "WATER_SHADER_WGSL must compute pixel footprint in uniform control flow for wave & specular AA"
+        );
     }
 
     #[test]
